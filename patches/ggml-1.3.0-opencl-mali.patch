@@ -1,0 +1,1696 @@
+diff -ruN a/include/ggml-opencl.h b/include/ggml-opencl.h
+--- a/include/ggml-opencl.h	2026-12-27 03:03:38
++++ b/include/ggml-opencl.h	2026-12-27 03:03:38
+@@ -20,6 +20,10 @@
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_opencl_reg(void);
+ 
+ // Programs built so far in this process: time (compiling or loading), compiled, taken from the cache.
++// Mali: the forms in use, which 0: matmul, 1: attention between images; "" on another GPU.
++GGML_BACKEND_API const char * ggml_backend_opencl_mali_form(ggml_backend_t backend, int which);
++// The largest attention score since the last call, of the forms with scores in fp16 or int8.
++GGML_BACKEND_API float ggml_backend_opencl_mali_largest_score(ggml_backend_t backend);
+ GGML_BACKEND_API void ggml_backend_opencl_build_stats(double * seconds, int * compiled, int * cached);
+ 
+ #ifdef  __cplusplus
+diff -ruN a/src/ggml-opencl/CMakeLists.txt b/src/ggml-opencl/CMakeLists.txt
+--- a/src/ggml-opencl/CMakeLists.txt	2026-12-16 18:50:10
++++ b/src/ggml-opencl/CMakeLists.txt	2026-12-27 03:03:38
+@@ -48,6 +48,10 @@
+                          ops/concat.cpp
+                          ops/timestep_embedding.cpp
+                          ops/flash_attn.cpp
++                         ops/flash_attn_mali.cpp
++                         ops/mul_mm_mali.cpp
++                         ops/mali_profile.cpp
++                         ops/mali_fuse.cpp
+                          ops/mul_mat.cpp
+                          ops/mul_mat_adreno.cpp
+                          ops/conv_2d.cpp
+@@ -486,6 +490,10 @@
+     flash_attn_f32_q4_0
+     flash_attn_f16
+     flash_attn_f32
++    flash_attn_mali
++    mul_mm_mali
++    flash_attn_block
++    mali_fuse
+ )
+ 
+ if (GGML_OPENCL_USE_ADRENO_KERNELS)
+diff -ruN a/src/ggml-opencl/cl-common.cpp b/src/ggml-opencl/cl-common.cpp
+--- a/src/ggml-opencl/cl-common.cpp	2026-12-27 03:03:38
++++ b/src/ggml-opencl/cl-common.cpp	2026-12-27 03:03:38
+@@ -2,10 +2,64 @@
+ #include "ops.h"
+ 
+ #include <chrono>
++#include <stdexcept>
+ #include <fstream>
+ 
+ static struct { double seconds; int compiled, cached; } g_build_stats;
+ 
++void ggml_cl_fail(const char * what, int err, const char * file, int line) {
++    static bool failed = false;
++    const char * name = strrchr(file, '/');
++    const std::string msg = "OpenCL error " + std::to_string(err) + " in " + std::string(what).substr(0, 80) +
++                            " (" + (name ? name + 1 : file) + ":" + std::to_string(line) + ")";
++    GGML_LOG_ERROR("ggml_opencl: %s\n", msg.c_str());
++    const bool release = strstr(what, "clRelease") != nullptr;
++    if (failed || release || std::uncaught_exceptions() > 0) {
++        return;
++    }
++    failed = true;
++    throw std::runtime_error(msg);
++}
++
++bool ggml_cl_debug_finish() {
++    static const bool on = getenv("GGML_OPENCL_DEBUG_FINISH") != nullptr;
++    return on;
++}
++
++void CL_CALLBACK ggml_cl_context_message(const char * text, const void *, size_t, void *) {
++    fprintf(stderr, "driver: %s\n", text ? text : "(no text)");
++    fflush(stderr);
++}
++
++void ggml_cl_debug_launch(cl_command_queue queue, cl_kernel kernel, cl_uint dim, const size_t * global, const size_t * local) {
++    char name[128] = "?";
++    clGetKernelInfo(kernel, CL_KERNEL_FUNCTION_NAME, sizeof(name) - 1, name, NULL);
++    fprintf(stderr, "kernel %s, global", name);
++    for (cl_uint i = 0; i < dim; ++i) fprintf(stderr, " %zu", global[i]);
++    fprintf(stderr, ", local");
++    if (local) for (cl_uint i = 0; i < dim; ++i) fprintf(stderr, " %zu", local[i]);
++    else fprintf(stderr, " chosen by the driver");
++    fflush(stderr);  // also seen if the driver ends the process here
++    cl_event evt;
++    const auto t0 = std::chrono::steady_clock::now();
++    const cl_int launched = clEnqueueNDRangeKernel(queue, kernel, dim, NULL, global, local, 0, NULL, &evt);
++    if (launched != CL_SUCCESS) {
++        fprintf(stderr, ": the launch failed with %d\n", launched);
++        ggml_cl_fail("clEnqueueNDRangeKernel", launched, __FILE__, __LINE__);
++        return;
++    }
++    const cl_int waited = clWaitForEvents(1, &evt);
++    cl_int status = 0;
++    const cl_int asked = clGetEventInfo(evt, CL_EVENT_COMMAND_EXECUTION_STATUS, sizeof(status), &status, NULL);
++    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++    fprintf(stderr, ": wait %d, execution status %d%s, %.1f ms\n", waited, status, asked ? " (not available)" : "", ms);
++    fflush(stderr);
++    clReleaseEvent(evt);
++    if (waited != CL_SUCCESS || status < 0) {
++        ggml_cl_fail(name, status < 0 ? status : waited, __FILE__, __LINE__);
++    }
++}
++
+ void ggml_backend_opencl_build_stats(double * seconds, int * compiled, int * cached) {
+     *seconds = g_build_stats.seconds;
+     *compiled = g_build_stats.compiled;
+@@ -65,7 +119,7 @@
+         p = clCreateProgramWithSource(ctx, 1, (const char**)&program_buffer, &program_size, &err);
+         if(err < 0) {
+             GGML_LOG_ERROR("OpenCL error creating program");
+-            if (fatal) exit(1);
++            if (fatal) ggml_cl_fail("clCreateProgramWithSource", err, __FILE__, __LINE__);
+             return NULL;
+         }
+ 
+@@ -91,7 +145,7 @@
+         free(program_log);
+         clReleaseProgram(p);
+         if (fatal) {
+-            exit(1);
++            ggml_cl_fail("clBuildProgram", err, __FILE__, __LINE__);
+         }
+         return nullptr;
+     }
+@@ -111,7 +165,7 @@
+     p = clCreateProgramWithBinary(ctx, 1, &dev, &bin_size, (const unsigned char**)&program_buffer, NULL, &err);
+     if(err < 0) {
+         GGML_LOG_ERROR("OpenCL error creating program from binary");
+-        exit(1);
++        ggml_cl_fail("program from binary", err, __FILE__, __LINE__);
+     }
+ 
+     err = clBuildProgram(p, 0, NULL, compile_opts.c_str(), NULL, NULL);
+@@ -122,7 +176,7 @@
+         clGetProgramBuildInfo(p, dev, CL_PROGRAM_BUILD_LOG, log_size + 1, program_log, NULL);
+         GGML_LOG_ERROR("ggml_opencl: kernel compile error:\n\n%s\n", program_log);
+         free(program_log);
+-        exit(1);
++        ggml_cl_fail("program from binary", err, __FILE__, __LINE__);
+     }
+ 
+     return p;
+@@ -830,6 +884,19 @@
+     }
+ 
+     GGML_LOG_INFO("ggml_opencl: loading OpenCL kernels");
++    if (backend_ctx->gpu_family == GPU_FAMILY::MALI) {
++        // Only what ggml_cl_mali_supports_op() accepts; none of these uses subgroups. Attention is compiled at its first use.
++        ggml_cl_load_kernels_add(backend_ctx);
++        ggml_cl_load_kernels_mul(backend_ctx);
++        ggml_cl_load_kernels_cpy(backend_ctx);
++        ggml_cl_load_kernels_concat(backend_ctx);
++        ggml_cl_load_kernels_gelu(backend_ctx);
++        ggml_cl_load_kernels_norm(backend_ctx);
++        ggml_cl_load_kernels_mul_mat_mali(backend_ctx);
++        GGML_LOG_CONT("\n");
++        backend_ctx->kernels_loaded = true;
++        return;
++    }
+     ggml_cl_load_kernels_add(backend_ctx);
+     ggml_cl_load_kernels_add_id(backend_ctx);
+     ggml_cl_load_kernels_tri(backend_ctx);
+diff -ruN a/src/ggml-opencl/cl-common.h b/src/ggml-opencl/cl-common.h
+--- a/src/ggml-opencl/cl-common.h	2026-12-16 18:50:10
++++ b/src/ggml-opencl/cl-common.h	2026-12-27 03:03:38
+@@ -60,9 +60,7 @@
+     do {                                                            \
+         cl_int err_ = (err);                                        \
+         if (err_ != CL_SUCCESS) {                                   \
+-            GGML_LOG_ERROR("ggml_opencl: %s error %d at %s:%d\n",  \
+-                #err, err_, __FILE__, __LINE__);                    \
+-            GGML_ASSERT(0);                                         \
++            ggml_cl_fail(#err, err_, __FILE__, __LINE__);           \
+         }                                                           \
+     } while (0)
+ 
+@@ -105,9 +103,30 @@
+ enum GPU_FAMILY {
+     ADRENO,
+     INTEL,
++    MALI,   // general kernels only, and only the operations ggml_cl_mali_supports_op() lists
+     UNKNOWN,
+ };
+ 
++// OpenCL errors are thrown as std::runtime_error, so that the caller can go on without the GPU
++// instead of ending the process. After the first one the backend must not be used any more; errors
++// while releasing its objects are then only logged.
++void ggml_cl_fail(const char * what, int err, const char * file, int line);
++
++// With GGML_OPENCL_DEBUG_FINISH set: waits after every kernel, prints its name, sizes, time and result, and the driver's messages.
++bool ggml_cl_debug_finish();
++// GGML_OPENCL_PROFILE=<file>: time of every kernel and operation, idle time, uploads. Written when a backend is freed.
++bool ggml_cl_profile();
++void ggml_cl_profile_launch(cl_command_queue queue, cl_kernel kernel, cl_uint dim, const size_t * global, const size_t * local, const ggml_tensor * tensor);
++void ggml_cl_profile_drain();  // after a wait for the queue
++void ggml_cl_profile_write();
++struct ggml_cl_profile_host {  // time the CPU spends in its scope: 0 launches, 1 waits, 2 uploads, 3 reads back
++    ggml_cl_profile_host(int what, size_t bytes = 0);
++    ~ggml_cl_profile_host();
++    int what; size_t bytes; double t0;
++};
++void ggml_cl_debug_launch(cl_command_queue queue, cl_kernel kernel, cl_uint dim, const size_t * global, const size_t * local);
++void CL_CALLBACK ggml_cl_context_message(const char * text, const void * data, size_t size, void * user);
++
+ enum ADRENO_GPU_GEN {
+     ADRENO_UNKNOWN,
+     A6X,
+@@ -625,6 +644,17 @@
+     // scratch for the decomposed flash attention prefill, sized per query chunk
+     ggml_cl_buffer prealloc_fa_vt;
+     ggml_cl_buffer prealloc_fa_kq;
++    ggml_cl_buffer prealloc_mali_y;  // Mali: tokens as q8_0, their factors; also the packed queries
++    ggml_cl_buffer prealloc_mali_f;
++    ggml_cl_buffer prealloc_mali_k, prealloc_mali_fk, prealloc_mali_v, prealloc_mali_fv;  // packed keys and values
++    ggml_cl_buffer prealloc_mali_peak;                                                    // the largest score
++    const ggml_tensor * mali_q8_of = nullptr;  // whose q8_0 form is in prealloc_mali_y and _f: q and kv are made from the same tokens
++    bool mali_split = false;  // the driver does not allow the work-groups of the int8 or fp16 attention: exact kernels are used instead
++    bool mali_dot = false;    // it has integer dot products
++    bool mali_fuse = false;   // GGML_OPENCL_MALI_FUSE: norm * scale + bias, and the rotary position, in one kernel each
++    int  mali_flush = 0;      // GGML_OPENCL_MALI_FLUSH: hand over to the GPU after so many launches, and after each graph
++    int  mali_since = 0;
++    cl_kernel mali_norm = nullptr, mali_rope = nullptr;
+     ggml_cl_buffer prealloc_fa_kqv;
+     ggml_cl_buffer prealloc_fa_sums;
+     ggml_cl_buffer prealloc_fa_vtq;
+@@ -834,6 +864,13 @@
+         return workgroup_size;
+     }
+ 
++    void launched() {
++        if (mali_flush > 0 && ++mali_since >= mali_flush) {
++            CL_CHECK(clFlush(queue));
++            mali_since = 0;
++        }
++    }
++
+     void enqueue_ndrange_kernel(cl_kernel kernel, cl_uint work_dim, size_t *global_work_size, size_t *local_work_size, const ggml_tensor * tensor) {
+         // From the spec on clEnqueueNDRangeKernel:
+         // If the device associated with command_queue is an OpenCL 2.1 or newer device,
+@@ -858,7 +895,17 @@
+         }
+ #else
+         GGML_UNUSED(tensor);
++        if (ggml_cl_profile()) {
++            ggml_cl_profile_launch(queue, kernel, work_dim, global_work_size, local_work_size, tensor);
++            launched();
++            return;
++        }
++        if (ggml_cl_debug_finish()) {
++            ggml_cl_debug_launch(queue, kernel, work_dim, global_work_size, local_work_size);
++            return;
++        }
+         CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, work_dim, NULL, global_work_size, local_work_size, 0, NULL, NULL));
++        launched();
+ #endif
+     }
+ 
+@@ -947,6 +994,7 @@
+ 
+     void free() {
+         clFinish(queue);
++        ggml_cl_profile_write();
+ 
+         ref_count--;
+         if (ref_count == 0) {
+@@ -1047,6 +1095,8 @@
+     cl_mem d = nullptr;
+     // Scales in image1d_buffer_t.
+     cl_mem d_img = nullptr;
++    // Mali: in the layout of kernels/mul_mm_mali.cl.
++    bool mali = false;
+     // Size of quantized values.
+     size_t size_q = 0;
+     // Size of scales.
+@@ -1078,6 +1128,7 @@
+         }
+         size_q = 0;
+         size_d = 0;
++        mali = false;
+     }
+ };
+ 
+diff -ruN a/src/ggml-opencl/ggml-opencl.cpp b/src/ggml-opencl/ggml-opencl.cpp
+--- a/src/ggml-opencl/ggml-opencl.cpp	2026-12-16 18:50:10
++++ b/src/ggml-opencl/ggml-opencl.cpp	2026-12-27 03:03:38
+@@ -424,7 +424,7 @@
+         cl_platform* platform = &platforms[user_platform_number];
+         if ((unsigned)user_device_number >= platform->n_devices) {
+             GGML_LOG_ERROR("ggml_opencl: invalid device number %d\n", user_device_number);
+-            exit(1);
++            ggml_cl_fail("device or platform choice", -1, __FILE__, __LINE__);
+         }
+         default_device      = &platform->devices[user_device_number];
+         candidate_devices   = platform->devices;
+@@ -442,7 +442,7 @@
+             }
+             if (user_platform_number == -1) {
+                 GGML_LOG_ERROR("ggml_opencl: no platform matching '%s' was found.\n", user_platform_string);
+-                exit(1);
++                ggml_cl_fail("device or platform choice", -1, __FILE__, __LINE__);
+             }
+         }
+ 
+@@ -453,7 +453,7 @@
+         default_device                    = p->default_device;
+         if (n_candidate_devices == 0) {
+             GGML_LOG_ERROR("ggml_opencl: selected platform '%s' does not have any devices.\n", p->name);
+-            exit(1);
++            ggml_cl_fail("device or platform choice", -1, __FILE__, __LINE__);
+         }
+ 
+         if (user_device_number == -1 && user_device_string != NULL && user_device_string[0] != 0) {
+@@ -466,7 +466,7 @@
+             }
+             if (user_device_number == -1) {
+                 GGML_LOG_ERROR("ggml_opencl: no device matching '%s' was found.\n", user_device_string);
+-                exit(1);
++                ggml_cl_fail("device or platform choice", -1, __FILE__, __LINE__);
+             }
+         }
+         if (user_device_number != -1) {
+@@ -508,7 +508,8 @@
+         // Driver threads created here inherit the caller's affinity.
+         ggml_cl_pin_self pin;
+         CL_CHECK(
+-            (shared_context = clCreateContext(properties, device_ids.size(), device_ids.data(), NULL, NULL, &err), err));
++            (shared_context = clCreateContext(properties, device_ids.size(), device_ids.data(),
++                getenv("GGML_OPENCL_DEBUG_FINISH") ? ggml_cl_context_message : NULL, NULL, &err), err));
+     }
+ 
+     for (auto dev = candidate_devices, dev_end = candidate_devices + n_candidate_devices; dev != dev_end; dev++) {
+@@ -602,7 +603,9 @@
+ #endif // GGML_OPENCL_SOA_Q
+ 
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+-    GGML_LOG_INFO("ggml_opencl: using kernels optimized for Adreno (GGML_OPENCL_USE_ADRENO_KERNELS)\n");
++    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {
++        GGML_LOG_INFO("ggml_opencl: using kernels optimized for Adreno (GGML_OPENCL_USE_ADRENO_KERNELS)\n");
++    }
+     if (backend_ctx->adreno_xmem_gemm_enabled) {
+         GGML_LOG_INFO("ggml_opencl: Adreno xmem F16xF32 GEMM enabled (temporary weight prepack)\n");
+     }
+@@ -648,6 +651,8 @@
+         }
+     } else if (strstr(dev_ctx->device_name.c_str(), "Intel")) {
+         dev_ctx->gpu_family = GPU_FAMILY::INTEL;
++    } else if (strstr(dev_ctx->device_name.c_str(), "Mali") || strstr(dev_ctx->device_name.c_str(), "Immortalis")) {
++        dev_ctx->gpu_family = GPU_FAMILY::MALI;
+     } else {
+         GGML_LOG_WARN("ggml_opencl: unsupported GPU '%s'.\n", dev_ctx->device_name.c_str());
+         dev_ctx->gpu_family = GPU_FAMILY::UNKNOWN;
+@@ -664,7 +669,7 @@
+     }
+ 
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+-    if (dev_ctx->gpu_family != GPU_FAMILY::ADRENO) {
++    if (dev_ctx->gpu_family != GPU_FAMILY::ADRENO && dev_ctx->gpu_family != GPU_FAMILY::MALI) {
+         GGML_LOG_WARN("ggml_opencl: Adreno-specific kernels should not be enabled for non-Adreno GPUs; "
+             "run on an Adreno GPU or recompile with CMake option `-DGGML_OPENCL_USE_ADRENO_KERNELS=OFF`\n");
+         return false;
+@@ -687,7 +692,8 @@
+ 
+     // If OpenCL 3.0 is supported, then check for cl_khr_subgroups, which becomes
+     // optional in OpenCL 3.0 (cl_khr_subgroup is mandatory in OpenCL 2.x)
+-    if (opencl_c_version.major == 3 && strstr(ext_buffer.data(), "cl_khr_subgroups") == NULL &&
++    if (dev_ctx->gpu_family != GPU_FAMILY::MALI &&  // its kernels use no subgroups
++        opencl_c_version.major == 3 && strstr(ext_buffer.data(), "cl_khr_subgroups") == NULL &&
+         strstr(ext_buffer.data(), "cl_intel_subgroups") == NULL) {
+         GGML_LOG_WARN("ggml_opencl: device does not support subgroups (cl_khr_subgroups or cl_intel_subgroups) "
+             "(note that subgroups is an optional feature in OpenCL 3.0)\n");
+@@ -714,6 +720,19 @@
+     }
+     dev_ctx->max_alloc_size = (size_t) std::min<cl_ulong>(max_alloc_size, std::numeric_limits<size_t>::max());
+ 
++    if (dev_ctx->gpu_family == GPU_FAMILY::MALI) {
++        size_t   max_wg    = 0;
++        cl_ulong local_mem = 0;
++        clGetDeviceInfo(dev_ctx->device, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, NULL);
++        clGetDeviceInfo(dev_ctx->device, CL_DEVICE_LOCAL_MEM_SIZE, sizeof(local_mem), &local_mem, NULL);
++        // the matmul uses groups of 128 with 16 KB, attention groups of 64 with up to 16 KB
++        if (max_wg < 128 || local_mem < 16 * 1024) {
++            GGML_LOG_WARN("ggml_opencl: too small for the kernels: work-group %zu, local memory %llu bytes\n",
++                max_wg, (unsigned long long) local_mem);
++            return false;
++        }
++    }
++
+     const char * str_opfilter = getenv("GGML_OPENCL_OPFILTER");
+     if (str_opfilter) {
+         dev_ctx->opfilter_str = str_opfilter;
+@@ -921,6 +940,9 @@
+ #ifdef GGML_OPENCL_PROFILING
+     command_queue_props |= CL_QUEUE_PROFILING_ENABLE;
+ #endif
++    if (ggml_cl_profile()) {
++        command_queue_props |= CL_QUEUE_PROFILING_ENABLE;
++    }
+     CL_CHECK((backend_ctx->queue = clCreateCommandQueue(context, device, command_queue_props, &err), err));
+ 
+     // delay kernel loading until the first buffer is created
+@@ -928,6 +950,7 @@
+ 
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+     // Allocate the intermediate buffer for transposed activations
++    if (backend_ctx->gpu_family == GPU_FAMILY::ADRENO) {
+     size_t required_B_d_bytes = 45088768;
+ 
+     // Ensure the buffer size does not exceed the maximum allocation size
+@@ -938,9 +961,21 @@
+     }
+ 
+     backend_ctx->prealloc_act_trans.allocate(context, max_B_d_bytes);
++    }
+ #endif // GGML_OPENCL_USE_ADRENO_KERNELS
+ 
+-    backend_ctx->disable_fusion = getenv("GGML_OPENCL_DISABLE_FUSION") != nullptr;
++    if (backend_ctx->gpu_family == GPU_FAMILY::MALI) {
++        const auto number = [](const char * name, int def) { const char * e = getenv(name); return e && *e ? atoi(e) : def; };
++        backend_ctx->mali_fuse  = number("GGML_OPENCL_MALI_FUSE", 1) != 0;
++        backend_ctx->mali_flush = number("GGML_OPENCL_MALI_FLUSH", 4);
++        size_t n = 0;
++        CL_CHECK(clGetDeviceInfo(backend_ctx->device, CL_DEVICE_EXTENSIONS, 0, NULL, &n));
++        std::string all(n, 0);
++        CL_CHECK(clGetDeviceInfo(backend_ctx->device, CL_DEVICE_EXTENSIONS, n, &all[0], NULL));
++        backend_ctx->mali_dot = all.find("cl_arm_integer_dot_product_accumulate_int8") != std::string::npos || all.find("cl_khr_integer_dot_product") != std::string::npos;
++    }
++    // The fused norm kernel needs subgroups.
++    backend_ctx->disable_fusion = getenv("GGML_OPENCL_DISABLE_FUSION") != nullptr || backend_ctx->gpu_family == GPU_FAMILY::MALI;
+     if (const char * env = getenv("GGML_OPENCL_FUSE_MM_GLU")) {
+         backend_ctx->fuse_mm_glu = atoi(env) != 0;
+     }
+@@ -1007,10 +1042,12 @@
+ static void ggml_backend_opencl_synchronize(ggml_backend_t backend) {
+     auto * backend_ctx = static_cast<ggml_backend_opencl_context *>(backend->context);
+ 
++    ggml_cl_profile_host profile(1);
+     cl_event evt;
+     CL_CHECK(clEnqueueBarrierWithWaitList(backend_ctx->queue, 0, nullptr, &evt));
+     CL_CHECK(clWaitForEvents(1, &evt));
+     CL_CHECK(clReleaseEvent(evt));
++    ggml_cl_profile_drain();
+ }
+ 
+ // True if two tensors share a device buffer with overlapping byte ranges. The pool
+@@ -1420,8 +1457,10 @@
+ 
+ static ggml_status ggml_backend_opencl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
++    ggml_cl_profile_host profile(0);
+ 
+     ggml_cl_pin_self pin;
++    backend_ctx->mali_q8_of = nullptr;
+ 
+     for (int i = 0; i < cgraph->n_nodes; i++) {
+         ggml_tensor * node = cgraph->nodes[i];
+@@ -1439,6 +1478,14 @@
+             continue;
+         }
+ 
++        if (backend_ctx->mali_fuse) {
++            const int n = ggml_cl_mali_fuse(backend_ctx, cgraph, i);
++            if (n > 0) {
++                i += n - 1;
++                continue;
++            }
++        }
++
+         if (!backend_ctx->disable_fusion && ggml_opencl_can_fuse(backend_ctx, cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
+             ggml_opencl_op_norm_fused(backend, node, cgraph->nodes[i+1], cgraph->nodes[i+2]);
+             i += 2;
+@@ -1522,11 +1569,56 @@
+         GGML_ASSERT(ok);
+     }
+ 
++    if (backend_ctx->mali_flush > 0) {
++        CL_CHECK(clFlush(backend_ctx->queue));
++        backend_ctx->mali_since = 0;
++    }
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+ // The optimized gemm and gemv kernels are used for large matrices without batch.
+ // tensor is the quantized weights matrix.
++// Mali: exactly the operations and shapes that were read and tested for its general kernels. ggml runs all others on the CPU.
++static bool ggml_cl_mali_supports_op(const struct ggml_tensor * op) {
++    const ggml_tensor * a = op->src[0];
++    const ggml_tensor * b = op->src[1];
++    const auto f32 = [](const ggml_tensor * t) { return t && t->type == GGML_TYPE_F32; };
++    switch (op->op) {
++        case GGML_OP_NONE:
++        case GGML_OP_RESHAPE:
++        case GGML_OP_VIEW:
++        case GGML_OP_PERMUTE:
++        case GGML_OP_TRANSPOSE:
++            return true;
++        case GGML_OP_ADD:
++        case GGML_OP_MUL:
++            return f32(op) && f32(a) && f32(b);
++        case GGML_OP_CPY:
++        case GGML_OP_CONT:
++            return f32(a) && (op->type == GGML_TYPE_F32 || (op->op == GGML_OP_CPY && op->type == GGML_TYPE_F16));
++        case GGML_OP_CONCAT:
++            return f32(op) && f32(a) && f32(b);
++        case GGML_OP_NORM:
++            return f32(op) && f32(a);
++        case GGML_OP_UNARY:  // launched as float4 in groups of 64
++            return ggml_get_unary_op(op) == GGML_UNARY_OP_GELU_ERF && f32(a) && ggml_is_contiguous(a) && ggml_nelements(a) % 256 == 0;
++        case GGML_OP_MUL_MAT:
++            return f32(op) && f32(b) && (f32(a) || a->type == GGML_TYPE_Q4_0) &&
++                   ggml_prec_get_src(op, 1) != GGML_PREC_BF16 && ggml_prec_get_src(op, 1) != GGML_PREC_F32 && !ggml_get_src_scale(op, 0) &&
++                   ggml_is_contiguous(a) && ggml_is_contiguous(b) && a->ne[0] % 32 == 0 &&
++                   a->ne[2] == 1 && a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1;
++        case GGML_OP_FLASH_ATTN_EXT: {  // no mask, sinks or bias; at least two queries
++            const ggml_tensor * v = op->src[2];
++            return f32(op) && f32(a) && b->type == v->type && (b->type == GGML_TYPE_F32 || b->type == GGML_TYPE_F16) &&
++                   (a->ne[0] == 64 || a->ne[0] == 128) && v->ne[0] == a->ne[0] && a->ne[1] > 1 &&
++                   !op->src[3] && !op->src[4] && !op->src[5] && !ggml_flash_attn_ext_has_bias(op) &&
++                   b->ne[2] == a->ne[2] && v->ne[2] == a->ne[2];
++        }
++        default:
++            return false;
++    }
++}
++
+ static bool ggml_opencl_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+     ggml_backend_opencl_device_context * dev_ctx     = (ggml_backend_opencl_device_context *)dev->context;
+     ggml_backend_opencl_context *        backend_ctx = dev_ctx->backend_ctx;
+@@ -1534,6 +1626,10 @@
+     // reject ops that match the opfilter regex
+     if (dev_ctx->opfilter && std::regex_match(std::string(ggml_op_desc(op)), *dev_ctx->opfilter)) {
+         return false;
++    }
++
++    if (dev_ctx->gpu_family == GPU_FAMILY::MALI) {
++        return ggml_cl_mali_supports_op(op);
+     }
+ 
+     switch (op->op) {
+diff -ruN a/src/ggml-opencl/kernels/flash_attn_block.cl b/src/ggml-opencl/kernels/flash_attn_block.cl
+--- a/src/ggml-opencl/kernels/flash_attn_block.cl	1970-01-01 09:00:00
++++ b/src/ggml-opencl/kernels/flash_attn_block.cl	2026-12-27 03:03:38
+@@ -0,0 +1,251 @@
++// Attention for Mali in blocks, head size 64: a work-group takes GQ queries of one head and goes through the keys, 64 at a time. With
++// GQ / 4 * 16 work-items, each makes a 4 x 4 tile of the scores and then a 4 x 4 tile of the result (4 queries x 4 of 64 columns),
++// like a matmul: few bytes read per multiplication. The scores stay in local memory, the sums of the result in registers.
++// MODE 0: float32. 1: scores and weights x values in fp16. 2: in int8, with a factor per query and per key (largest = 127), weights
++// 0..127 relative to the largest of the 64, and values with a factor per 64 keys. For 1 and 2 queries, keys and values are packed
++// before: 4 rows together, 4 columns at a time, so that a tile needs one read.
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++#ifdef KV_HALF
++#define KV4 half4
++#define TO_F4(x) convert_float4(x)
++#define TO_H4(x) (x)
++#else
++#define KV4 float4
++#define TO_F4(x) (x)
++#define TO_H4(x) convert_half4(x)
++#endif
++#if defined(cl_arm_integer_dot_product_accumulate_int8)
++#pragma OPENCL EXTENSION cl_arm_integer_dot_product_accumulate_int8 : enable
++#define DOT(a, b, s) arm_dot_acc(a, b, s)
++#elif defined(cl_khr_integer_dot_product)
++#define DOT(a, b, s) ((s) + dot(a, b))
++#else
++#define DOT(a, b, s) ((s) + (int) (a).x * (b).x + (int) (a).y * (b).y + (int) (a).z * (b).z + (int) (a).w * (b).w)
++#endif
++
++// ---- packing: row r of n goes to tile r / 4, place r % 4
++#define PLACE(slot, r, i) ((((ulong) (slot) * ((n + 3) / 4) + (r) / 4) * 16 + (i)) * 4 + (r) % 4)
++#define ROW_OF(T) \
++    const int r = (int) get_global_id(0), slot = (int) get_global_id(1), n4 = (n + 3) / 4 * 4; \
++    if (r >= n4) return; \
++    global const T * x = (global const T *) (a + off + (slot / n_head) * nb3 + (slot % n_head) * nb2 + min(r, n - 1) * nb1);
++#define ARGS global const char * a, ulong off, ulong nb1, ulong nb2, ulong nb3
++kernel void fa_pack_q(ARGS, global half4 * y, global float * f, int n, int n_head) { ROW_OF(float4) for (int i = 0; i < 16; ++i) y[PLACE(slot, r, i)] = convert_half4(x[i]); }
++kernel void fa_pack_k(ARGS, global half4 * y, global float * f, int n, int n_head) { ROW_OF(KV4)    for (int i = 0; i < 16; ++i) y[PLACE(slot, r, i)] = TO_H4(x[i]); }
++#define TO_INT8(LOAD) \
++    float4 m4 = fabs(LOAD(x[0])); \
++    for (int i = 1; i < 16; ++i) m4 = max(m4, fabs(LOAD(x[i]))); \
++    const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), id = m > 0.0f ? 127.0f / m : 0.0f; \
++    for (int i = 0; i < 16; ++i) y[PLACE(slot, r, i)] = convert_char4(rint(LOAD(x[i]) * id)); \
++    f[(ulong) slot * n4 + r] = m / 127.0f;
++#define SAME(x) (x)
++kernel void fa_pack_q8(ARGS, global char4 * y, global float * f, int n, int n_head) { ROW_OF(float4) TO_INT8(SAME) }
++kernel void fa_pack_k8(ARGS, global char4 * y, global float * f, int n, int n_head) { ROW_OF(KV4) TO_INT8(TO_F4) }
++// Values: 4 keys next to each other, for dot products over the keys; one factor per 64 keys.
++kernel void fa_pack_v8(ARGS, global char16 * y, global float * f, int n, int n_head) {
++    const int b = (int) get_global_id(0), slot = (int) get_global_id(1), blocks = (n + 63) / 64;
++    if (b >= blocks) return;
++    a += off + (slot / n_head) * nb3 + (slot % n_head) * nb2;
++    float4 m4 = (float4)(0.0f);
++    for (int k = 0; k < 64; ++k) {
++        global const KV4 * x = (global const KV4 *) (a + min(b * 64 + k, n - 1) * nb1);
++        for (int i = 0; i < 16; ++i) m4 = max(m4, fabs(TO_F4(x[i])));
++    }
++    const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), id = m > 0.0f ? 127.0f / m : 0.0f;
++    f[slot * blocks + b] = m / 127.0f;
++    y += ((ulong) slot * blocks + b) * 256;
++    for (int j = 0; j < 16; ++j) {
++        global const KV4 * x0 = (global const KV4 *) (a + min(b * 64 + 4 * j, n - 1) * nb1), * x1 = (global const KV4 *) (a + min(b * 64 + 4 * j + 1, n - 1) * nb1);
++        global const KV4 * x2 = (global const KV4 *) (a + min(b * 64 + 4 * j + 2, n - 1) * nb1), * x3 = (global const KV4 *) (a + min(b * 64 + 4 * j + 3, n - 1) * nb1);
++        for (int i = 0; i < 16; ++i) {
++            const char4 c0 = convert_char4(rint(TO_F4(x0[i]) * id)), c1 = convert_char4(rint(TO_F4(x1[i]) * id)), c2 = convert_char4(rint(TO_F4(x2[i]) * id)), c3 = convert_char4(rint(TO_F4(x3[i]) * id));
++            y[j * 16 + i] = (char16)(c0.x, c1.x, c2.x, c3.x, c0.y, c1.y, c2.y, c3.y, c0.z, c1.z, c2.z, c3.z, c0.w, c1.w, c2.w, c3.w);
++        }
++    }
++}
++
++#define EACH(X) X(0) X(1) X(2) X(3)
++#if MODE == 0
++#define SCORE4 float4
++#define P4 float4
++#define NEVER (-3.0e38f)
++#define FROM_S(x) (x)
++#define TO_S(x) (x)
++#else
++#define SCORE4 half4
++#define NEVER (-60000.0f)
++#define FROM_S(x) convert_float4(x)
++#define TO_S(x) convert_half4(x)
++#if MODE == 1
++#define P4 half4
++#else
++#define P4 char4
++#endif
++#endif
++#define SYNC barrier(CLK_LOCAL_MEM_FENCE);
++#define PARTS (GQ / 4 * 16 / GQ)  // 4: so many work-items share the 64 scores of a query
++
++kernel void fa_mali_block(
++    ARGS, global const char * k, ulong k_off, ulong k_nb1, ulong k_nb2, ulong k_nb3,
++    global const char * v, ulong v_off, ulong v_nb1, ulong v_nb2, ulong v_nb3,
++    global char * o, ulong o_off, ulong o_nb1, ulong o_nb2, ulong o_nb3,
++    global const char * yq, global const float * fq, global const char * yk, global const float * fk, global const char * yv, global const float * fv,
++    volatile global int * peak, int n_q, int n_kv, int n_head, int h0, float scale
++) {
++    local SCORE4 S[GQ * 16];  // scores, then weights in the same place
++    local float part[GQ * 4], keep[GQ], gain[GQ];
++    local P4 * P = (local P4 *) S;
++    const int id = (int) get_local_id(0), slot = h0 + (int) get_global_id(1), h = slot % n_head, b = slot / n_head, first = (int) get_group_id(0) * GQ;
++    const int w = id / 16, tq = w % (GQ / 16) * 4 + (id & 3), tk = w / (GQ / 16) * 4 + ((id >> 2) & 3);  // a warp: 4 x 4 neighbouring tiles
++    const int row = id % GQ, quarter = id / GQ, q0 = first + 4 * tq, kt = (n_kv + 3) / 4, blocks = (n_kv + 63) / 64;
++    if (first >= n_q) return;  // the same for the whole group
++#if MODE == 0
++    a += off + b * nb3 + h * nb2;
++    k += k_off + b * k_nb3 + h * k_nb2;
++    v += v_off + b * v_nb3 + h * v_nb2 + tk * sizeof(KV4);
++#define DQ(t) global const float4 * a##t = (global const float4 *) (a + min(q0 + t, n_q - 1) * nb1);
++    EACH(DQ)
++#else
++    const int qt = (n_q + 3) / 4;
++    const ulong q_tile = (ulong) slot * qt + min(q0 / 4, qt - 1);
++#if MODE == 2
++    const float4 sq = vload4(q_tile, fq) * scale;
++#endif
++#endif
++#define DR(t) float4 r##t = (float4)(0.0f);
++    EACH(DR)
++    float m = -3.0e38f, l = 0.0f;
++    for (int k0 = 0; k0 < n_kv; k0 += 64) {
++        // 1. a tile of the scores
++        {
++            const int c0 = k0 + 4 * tk;
++#define DS(t) float4 s##t = (float4)(0.0f);
++            EACH(DS)
++#if MODE == 0
++#define DK_(t) global const KV4 * b##t = (global const KV4 *) (k + min(c0 + t, n_kv - 1) * k_nb1);
++            EACH(DK_)
++            for (int i = 0; i < 16; ++i) {
++                const float4 k0_ = TO_F4(b0[i]), k1_ = TO_F4(b1[i]), k2_ = TO_F4(b2[i]), k3_ = TO_F4(b3[i]);
++#define ST(t) { const float4 y = a##t[i]; s##t += (float4)(dot(y, k0_), dot(y, k1_), dot(y, k2_), dot(y, k3_)); }
++                EACH(ST)
++            }
++#elif MODE == 1
++            global const half16 * qp = (global const half16 *) yq + q_tile * 16;
++            global const half16 * kp = (global const half16 *) yk + ((ulong) slot * kt + min(c0 / 4, kt - 1)) * 16;
++            for (int i = 0; i < 16; i += 4) {
++#define DE(t) half4 e##t = (half4)(0.0f);
++                EACH(DE)
++                for (int j = i; j < i + 4; ++j) {
++                    const half16 kk = kp[j], qq = qp[j];
++                    const half4 y0 = qq.s0123, y1 = qq.s4567, y2 = qq.s89ab, y3 = qq.scdef;
++#define ST(t) e##t += (half4)(dot(y##t, kk.s0123), dot(y##t, kk.s4567), dot(y##t, kk.s89ab), dot(y##t, kk.scdef));
++                    EACH(ST)
++                }
++#define SE(t) s##t += convert_float4(e##t);
++                EACH(SE)
++            }
++#else
++            const ulong k_tile = (ulong) slot * kt + min(c0 / 4, kt - 1);
++            global const char16 * qp = (global const char16 *) yq + q_tile * 16, * kp = (global const char16 *) yk + k_tile * 16;
++#define DE(t) int4 e##t = (int4)(0);
++            EACH(DE)
++            for (int i = 0; i < 16; ++i) {
++                const char16 kk = kp[i], qq = qp[i];
++                const char4 y0 = qq.s0123, y1 = qq.s4567, y2 = qq.s89ab, y3 = qq.scdef;
++#define ST(t) e##t.x = DOT(y##t, kk.s0123, e##t.x); e##t.y = DOT(y##t, kk.s4567, e##t.y); e##t.z = DOT(y##t, kk.s89ab, e##t.z); e##t.w = DOT(y##t, kk.scdef, e##t.w);
++                EACH(ST)
++            }
++            const float4 sk = vload4(k_tile, fk);
++            s0 = convert_float4(e0) * (sk * sq.x); s1 = convert_float4(e1) * (sk * sq.y); s2 = convert_float4(e2) * (sk * sq.z); s3 = convert_float4(e3) * (sk * sq.w);
++#endif
++            const int4 there = (int4)(c0, c0 + 1, c0 + 2, c0 + 3) < (int4)(n_kv);
++            local SCORE4 * to = S + (tq * 16 + tk) * 4;
++#if MODE == 2
++#define PUT(t) to[t] = TO_S(select((float4)(NEVER), s##t, there));
++#else
++#define PUT(t) to[t] = TO_S(select((float4)(NEVER), s##t * scale, there));
++#endif
++            EACH(PUT)
++        }
++        SYNC
++        // 2. weights: a quarter of a query's 64 scores per work-item
++        {
++            local SCORE4 * from = S + ((row / 4) * 16 + quarter * 4) * 4 + row % 4;
++            const float4 x0 = FROM_S(from[0]), x1 = FROM_S(from[4]), x2 = FROM_S(from[8]), x3 = FROM_S(from[12]);
++            const float4 y4 = max(max(x0, x1), max(x2, x3));
++            part[row * 4 + quarter] = max(max(y4.x, y4.y), max(y4.z, y4.w));
++            SYNC
++            const float4 p4 = vload4(row, part);
++            const float mb = max(max(p4.x, p4.y), max(p4.z, p4.w)), m2 = max(m, mb), old = exp(max(m - m2, -100.0f));
++            m = m2;
++            local P4 * to = P + ((row / 4) * 16 + quarter * 4) * 4 + row % 4;
++#if MODE == 2
++            const float g = exp(max(mb - m2, -100.0f));
++#define WEIGHT(t) { const float4 p = exp(max(x##t - mb, -100.0f)); w4 += p; to[t * 4] = convert_char4(rint(p * 127.0f)); }
++#else
++            const float g = 1.0f;
++#define WEIGHT(t) { const float4 p = exp(max(x##t - m2, -100.0f)); w4 += p; to[t * 4] = TO_S(p); }
++#endif
++            float4 w4 = (float4)(0.0f);
++            EACH(WEIGHT)
++            l = l * old + (w4.x + w4.y + w4.z + w4.w) * g;
++            if (quarter == 0) { keep[row] = old; gain[row] = g; }
++        }
++        SYNC
++        // 3. a tile of the result
++        {
++            local const P4 * from = P + tq * 64;
++            const float4 f = vload4(tq, keep);
++#if MODE == 2
++            global const char16 * vp = (global const char16 *) yv + ((ulong) slot * blocks + k0 / 64) * 256 + tk;
++#define DI(t) int4 e##t = (int4)(0);
++            EACH(DI)
++            for (int j = 0; j < 16; ++j) {
++                const char16 vv = vp[j * 16], pp = ((local const char16 *) from)[j];
++                const char4 y0 = pp.s0123, y1 = pp.s4567, y2 = pp.s89ab, y3 = pp.scdef;
++#define VA(t) e##t.x = DOT(y##t, vv.s0123, e##t.x); e##t.y = DOT(y##t, vv.s4567, e##t.y); e##t.z = DOT(y##t, vv.s89ab, e##t.z); e##t.w = DOT(y##t, vv.scdef, e##t.w);
++                EACH(VA)
++            }
++            const float4 gg = vload4(tq, gain) * (fv[slot * blocks + k0 / 64] * (1.0f / 127.0f));
++            r0 = r0 * f.x + convert_float4(e0) * gg.x; r1 = r1 * f.y + convert_float4(e1) * gg.y; r2 = r2 * f.z + convert_float4(e2) * gg.z; r3 = r3 * f.w + convert_float4(e3) * gg.w;
++#else
++#if MODE == 0
++#define V4 float4
++#define BACK(x) (x)
++#else
++#define V4 half4
++#define BACK(x) convert_float4(x)
++            global const half16 * vp = (global const half16 *) yv + (ulong) slot * kt * 16 + tk;
++#endif
++#define DV_(t) V4 e##t = (V4)(0.0f);
++            EACH(DV_)
++            for (int j = 0; j < 16; ++j) {
++#if MODE == 0
++                const int c = k0 + 4 * j;
++#define LV(t) const V4 v##t = TO_F4(*(global const KV4 *) (v + min(c + t, n_kv - 1) * v_nb1));
++                EACH(LV)
++#else
++                const half16 vv = vp[min(k0 / 4 + j, kt - 1) * 16];
++                const half4 v0 = vv.s0123, v1 = vv.s4567, v2 = vv.s89ab, v3 = vv.scdef;
++#endif
++#define VA(t) { const V4 y = from[j * 4 + t]; e##t += y.x * v0 + y.y * v1 + y.z * v2 + y.w * v3; }
++                EACH(VA)
++            }
++            r0 = r0 * f.x + BACK(e0); r1 = r1 * f.y + BACK(e1); r2 = r2 * f.z + BACK(e2); r3 = r3 * f.w + BACK(e3);
++#endif
++        }
++        SYNC
++    }
++    part[row * 4 + quarter] = l;
++    if (quarter == 0) keep[row] = m;
++    SYNC
++#define TOTAL(t) { const float4 p4 = vload4(tq * 4 + t, part); const float f = 1.0f / (p4.x + p4.y + p4.z + p4.w); \
++        if (q0 + t < n_q) *(global float4 *) (o + o_off + b * o_nb3 + h * o_nb1 + (q0 + t) * o_nb2 + tk * 16) = r##t * f; }
++    EACH(TOTAL)
++#if MODE != 0
++    if (id < GQ / 4) {  // the largest score of all, times 64: fp16 and int8 are only good for small ones, the caller looks at it
++        const float4 p4 = vload4(id, keep);
++        atomic_max(peak, convert_int(min(max(max(p4.x, p4.y), max(p4.z, p4.w)), 1.0e6f) * 64.0f));
++    }
++#endif
++}
+diff -ruN a/src/ggml-opencl/kernels/flash_attn_mali.cl b/src/ggml-opencl/kernels/flash_attn_mali.cl
+--- a/src/ggml-opencl/kernels/flash_attn_mali.cl	1970-01-01 09:00:00
++++ b/src/ggml-opencl/kernels/flash_attn_mali.cl	2026-12-27 03:03:38
+@@ -0,0 +1,97 @@
++// Attention for Mali in three kernels, for heads of 128 (four blocks at the end of the network) and where a driver does not allow the
++// work-groups of flash_attn_block.cl. Queries float32, keys and values float32 or fp16. No barriers, no local memory; exact.
++#ifdef KV_HALF
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++#define KV4 half4
++#define TO_F4(x) convert_float4(x)
++#else
++#define KV4 float4
++#define TO_F4(x) (x)
++#endif
++#define DK4 (DK / 4)
++#define DV4 (DV / 4)
++#define NEVER (-3.0e38f)  // the programs are built with -cl-finite-math-only
++
++// 1. scores of 4 queries and 4 keys per work-item, heads h0, h0 + 1, ... The number of keys is rounded up to 4.
++kernel void fa_mali_scores(
++    global const char * q, ulong q_off, ulong q_nb1, ulong q_nb2, ulong q_nb3,
++    global const char * k, ulong k_off, ulong k_nb1, ulong k_nb2, ulong k_nb3,
++    global float * s, int n_q, int n_kv, int n_head, int h0, float scale
++) {
++    const int iq = 4 * (int) get_global_id(0), ik = 4 * (int) get_global_id(1), slot = (int) get_global_id(2);
++    const int h = (h0 + slot) % n_head, b = (h0 + slot) / n_head, stride = (n_kv + 3) / 4 * 4;
++    if (iq >= n_q || ik >= n_kv) return;
++    q += q_off + b * q_nb3 + h * q_nb2;
++    k += k_off + b * k_nb3 + h * k_nb2;
++    global const float4 * q0 = (global const float4 *) (q + iq * q_nb1);
++    global const float4 * q1 = (global const float4 *) (q + min(iq + 1, n_q - 1) * q_nb1);
++    global const float4 * q2 = (global const float4 *) (q + min(iq + 2, n_q - 1) * q_nb1);
++    global const float4 * q3 = (global const float4 *) (q + min(iq + 3, n_q - 1) * q_nb1);
++    global const KV4 * k0 = (global const KV4 *) (k + ik * k_nb1);
++    global const KV4 * k1 = (global const KV4 *) (k + min(ik + 1, n_kv - 1) * k_nb1);
++    global const KV4 * k2 = (global const KV4 *) (k + min(ik + 2, n_kv - 1) * k_nb1);
++    global const KV4 * k3 = (global const KV4 *) (k + min(ik + 3, n_kv - 1) * k_nb1);
++    float4 r0 = (float4)(0.0f), r1 = (float4)(0.0f), r2 = (float4)(0.0f), r3 = (float4)(0.0f);
++    for (int i = 0; i < DK4; ++i) {
++        const float4 a0 = TO_F4(k0[i]), a1 = TO_F4(k1[i]), a2 = TO_F4(k2[i]), a3 = TO_F4(k3[i]);
++        float4 x;
++        x = q0[i]; r0 += (float4)(dot(x, a0), dot(x, a1), dot(x, a2), dot(x, a3));
++        x = q1[i]; r1 += (float4)(dot(x, a0), dot(x, a1), dot(x, a2), dot(x, a3));
++        x = q2[i]; r2 += (float4)(dot(x, a0), dot(x, a1), dot(x, a2), dot(x, a3));
++        x = q3[i]; r3 += (float4)(dot(x, a0), dot(x, a1), dot(x, a2), dot(x, a3));
++    }
++    r0 *= scale; r1 *= scale; r2 *= scale; r3 *= scale;
++    if (ik + 1 >= n_kv) { r0.y = NEVER; r1.y = NEVER; r2.y = NEVER; r3.y = NEVER; }
++    if (ik + 2 >= n_kv) { r0.z = NEVER; r1.z = NEVER; r2.z = NEVER; r3.z = NEVER; }
++    if (ik + 3 >= n_kv) { r0.w = NEVER; r1.w = NEVER; r2.w = NEVER; r3.w = NEVER; }
++    s += (ulong) slot * ((n_q + 3) / 4 * 4) * stride + (ulong) iq * stride + ik;
++    vstore4(r0, 0, s);
++    vstore4(r1, 0, s + stride);
++    vstore4(r2, 0, s + 2 * stride);
++    vstore4(r3, 0, s + 3 * stride);
++}
++
++// 2. softmax of each row, in place
++kernel void fa_mali_softmax(global float * s, int n_q, int n_kv) {
++    const int iq = (int) get_global_id(0), slot = (int) get_global_id(1), n4 = (n_kv + 3) / 4;
++    if (iq >= n_q) return;
++    global float4 * r = (global float4 *) (s + ((ulong) slot * ((n_q + 3) / 4 * 4) + iq) * (4 * n4));
++    float4 m4 = r[0];
++    for (int i = 1; i < n4; ++i) m4 = max(m4, r[i]);
++    const float m = max(max(m4.x, m4.y), max(m4.z, m4.w));
++    float4 t4 = (float4)(0.0f);
++    for (int i = 0; i < n4; ++i) t4 += exp(max(r[i] - m, -100.0f));
++    const float f = 1.0f / (t4.x + t4.y + t4.z + t4.w);
++    for (int i = 0; i < n4; ++i) r[i] = exp(max(r[i] - m, -100.0f)) * f;
++}
++
++// 3. weights times values: 4 queries and 4 columns per work-item
++kernel void fa_mali_values(
++    global const float * s,
++    global const char * v, ulong v_off, ulong v_nb1, ulong v_nb2, ulong v_nb3,
++    global char * o, ulong o_off, ulong o_nb1, ulong o_nb2, ulong o_nb3,
++    int n_q, int n_kv, int n_head, int h0
++) {
++    const int iq = 4 * (int) get_global_id(0), c = (int) get_global_id(1), slot = (int) get_global_id(2);
++    const int h = (h0 + slot) % n_head, b = (h0 + slot) / n_head, n4 = (n_kv + 3) / 4;
++    if (iq >= n_q || c >= DV4) return;
++    v += v_off + b * v_nb3 + h * v_nb2 + c * sizeof(KV4);
++    global const float4 * p = (global const float4 *) s + ((ulong) slot * ((n_q + 3) / 4 * 4) + iq) * n4;
++    float4 r0 = (float4)(0.0f), r1 = (float4)(0.0f), r2 = (float4)(0.0f), r3 = (float4)(0.0f);
++    for (int i = 0; i < n4; ++i) {
++        const float4 a0 = TO_F4(*(global const KV4 *) (v + 4 * i * v_nb1));
++        const float4 a1 = TO_F4(*(global const KV4 *) (v + min(4 * i + 1, n_kv - 1) * v_nb1));
++        const float4 a2 = TO_F4(*(global const KV4 *) (v + min(4 * i + 2, n_kv - 1) * v_nb1));
++        const float4 a3 = TO_F4(*(global const KV4 *) (v + min(4 * i + 3, n_kv - 1) * v_nb1));
++        float4 w;
++        w = p[i];          r0 += w.x * a0 + w.y * a1 + w.z * a2 + w.w * a3;
++        w = p[i + n4];     r1 += w.x * a0 + w.y * a1 + w.z * a2 + w.w * a3;
++        w = p[i + 2 * n4]; r2 += w.x * a0 + w.y * a1 + w.z * a2 + w.w * a3;
++        w = p[i + 3 * n4]; r3 += w.x * a0 + w.y * a1 + w.z * a2 + w.w * a3;
++    }
++    o += o_off + b * o_nb3 + h * o_nb1 + c * sizeof(float4);
++    *(global float4 *) (o + iq * o_nb2) = r0;
++    if (iq + 1 < n_q) *(global float4 *) (o + (iq + 1) * o_nb2) = r1;
++    if (iq + 2 < n_q) *(global float4 *) (o + (iq + 2) * o_nb2) = r2;
++    if (iq + 3 < n_q) *(global float4 *) (o + (iq + 3) * o_nb2) = r3;
++}
+diff -ruN a/src/ggml-opencl/kernels/mali_fuse.cl b/src/ggml-opencl/kernels/mali_fuse.cl
+--- a/src/ggml-opencl/kernels/mali_fuse.cl	1970-01-01 09:00:00
++++ b/src/ggml-opencl/kernels/mali_fuse.cl	2026-12-27 03:03:38
+@@ -0,0 +1,34 @@
++// Small operations of the network in one kernel each, one row per work-item, for Mali.
++// (x - mean) / sqrt(variance + eps) * w + b. y may be x itself.
++kernel void mali_norm(
++    global const char * x, ulong x_off, ulong x1, ulong x2, ulong x3, global const char * w, ulong w_off, global const char * b, ulong b_off,
++    global char * y, ulong y_off, ulong y1, ulong y2, ulong y3, int n, int n1, float eps
++) {
++    const int i1 = (int) get_global_id(0), i2 = (int) get_global_id(1), i3 = (int) get_global_id(2), n4 = n / 4;
++    if (i1 >= n1) return;
++    global const float4 * p = (global const float4 *) (x + x_off + i1 * x1 + i2 * x2 + i3 * x3);
++    global const float4 * s = (global const float4 *) (w + w_off), * t = (global const float4 *) (b + b_off);
++    global float4 * r = (global float4 *) (y + y_off + i1 * y1 + i2 * y2 + i3 * y3);
++    float4 m4 = (float4)(0.0f);
++    for (int i = 0; i < n4; ++i) m4 += p[i];
++    const float mean = (m4.x + m4.y + m4.z + m4.w) / n;
++    float4 v4 = (float4)(0.0f);
++    for (int i = 0; i < n4; ++i) { const float4 d = p[i] - mean; v4 += d * d; }  // in two passes, like the CPU: exact also far from zero
++    const float f = 1.0f / sqrt((v4.x + v4.y + v4.z + v4.w) / n + eps);
++    for (int i = 0; i < n4; ++i) r[i] = (p[i] - mean) * f * s[i] + t[i];
++}
++// Rotary position: x * c + (second half, first half) * s; c and s are the same for all heads. y may be x itself.
++kernel void mali_rope(
++    global const char * x, ulong x_off, ulong x1, ulong x2, ulong x3, global const char * c, ulong c_off, global const char * s, ulong s_off, ulong c2,
++    global char * y, ulong y_off, ulong y1, ulong y2, ulong y3, int n
++) {
++    const int i1 = (int) get_global_id(0), i2 = (int) get_global_id(1), i3 = (int) get_global_id(2), h = n / 8;
++    global const float4 * p = (global const float4 *) (x + x_off + i1 * x1 + i2 * x2 + i3 * x3);
++    global const float4 * u = (global const float4 *) (c + c_off + i2 * c2), * v = (global const float4 *) (s + s_off + i2 * c2);
++    global float4 * r = (global float4 *) (y + y_off + i1 * y1 + i2 * y2 + i3 * y3);
++    for (int i = 0; i < h; ++i) {
++        const float4 a = p[i], b = p[i + h];
++        r[i] = a * u[i] + b * v[i];
++        r[i + h] = b * u[i + h] + a * v[i + h];
++    }
++}
+diff -ruN a/src/ggml-opencl/kernels/mul_mm_mali.cl b/src/ggml-opencl/kernels/mul_mm_mali.cl
+--- a/src/ggml-opencl/kernels/mul_mm_mali.cl	1970-01-01 09:00:00
++++ b/src/ggml-opencl/kernels/mul_mm_mali.cl	2026-12-27 03:03:38
+@@ -0,0 +1,92 @@
++// Matmul for Mali: q4_0 weights times float32 tokens, written from the arithmetic of ggml's q4_0 (no code taken over).
++// No local memory, no barriers: on Mali that is ordinary memory, and what limits these kernels is how much they read into registers.
++//
++// Weights (made at upload): 4 rows together. For every 32 columns 64 bytes, four uchar16: number u has columns 4u..4u+3 of
++// the 4 rows in its low nibbles and columns 4u+16..4u+19 in its high ones, as signed 4-bit numbers. The factors are 4 halfs.
++// A work-item makes 4 outputs of 4 tokens (INT8: tokens as q8_0, the CPU's scheme, a factor per 32 values, largest = 127) or of 3
++// (float32, for GPUs without integer dot products).
++#pragma OPENCL EXTENSION cl_khr_fp16 : enable
++#ifdef INT8
++#define TM 4
++#define EACH(X) X(0) X(1) X(2) X(3)
++#if defined(cl_arm_integer_dot_product_accumulate_int8)
++#pragma OPENCL EXTENSION cl_arm_integer_dot_product_accumulate_int8 : enable
++#define DOT(a, b, s) arm_dot_acc(a, b, s)
++#elif defined(cl_khr_integer_dot_product)
++#define DOT(a, b, s) ((s) + dot(a, b))
++#else
++#define DOT(a, b, s) ((s) + (int) (a).x * (b).x + (int) (a).y * (b).y + (int) (a).z * (b).z + (int) (a).w * (b).w)
++#endif
++
++// Tokens to q8_0: per block 8 x (4 tokens x char4), the factors behind each other in f.
++kernel void mm_mali_q8(global const char * a, ulong a_off, global char4 * y, global float * f, int K, int M) {
++    const int b = (int) get_global_id(0), row = (int) get_global_id(1), g = row / TM, t = row % TM, B = K / 32;
++    if (b >= B) return;
++    global const float4 * x = (global const float4 *) (a + a_off) + (ulong) min(row, M - 1) * (K / 4) + b * 8;
++    float4 m4 = fabs(x[0]);
++    for (int i = 1; i < 8; ++i) m4 = max(m4, fabs(x[i]));
++    const float m = max(max(m4.x, m4.y), max(m4.z, m4.w)), d = m / 127.0f, id = m > 0.0f ? 127.0f / m : 0.0f;
++    y += ((ulong) g * B + b) * (8 * TM) + t;
++    for (int i = 0; i < 8; ++i) y[i * TM] = convert_char4(rint(x[i] * id));
++    f[((ulong) g * B + b) * TM + t] = d;
++}
++#else
++#define TM 3
++#define EACH(X) X(0) X(1) X(2)
++#endif
++
++kernel void mm_mali(
++    global const uchar16 * q, global const half * d,
++#ifdef INT8
++    global const char16 * y, global const float * f,
++#else
++    global const char * a, ulong a_off,
++#endif
++    global char * o, ulong o_off, int K, int N, int M
++) {
++    const int n0 = 4 * (int) get_global_id(0), m0 = TM * (int) get_global_id(1), B = K / 32;
++    if (m0 >= M || n0 >= N) return;
++    q += (ulong) n0 * B;
++    d += (ulong) n0 * B;
++#ifdef INT8
++    y += (ulong) (m0 / TM) * B * 8;
++    f += (ulong) (m0 / TM) * B * TM;
++#else
++#define DECLARE(t) global const float4 * a##t = (global const float4 *) (a + a_off) + (ulong) min(m0 + t, M - 1) * (K / 4);
++    EACH(DECLARE)
++#endif
++#define ZERO(t) float4 r##t = (float4)(0.0f);
++    EACH(ZERO)
++    for (int b = 0; b < B; ++b) {
++        const float4 dw = vload_half4(b, d);
++#ifdef INT8
++#define S0(t) int4 s##t = (int4)(0);
++        EACH(S0)
++#define DOTS(S, W, V) S.x = DOT(W.s0123, V, S.x); S.y = DOT(W.s4567, V, S.y); S.z = DOT(W.s89ab, V, S.z); S.w = DOT(W.scdef, V, S.w);  // (a parameter "w" would also change .w)
++        for (int u = 0; u < 4; ++u) {
++            const uchar16 x = q[4 * b + u];
++            const char16 lo = as_char16(x << (uchar16)(4)), hi = as_char16(x & (uchar16)(0xF0));  // 16 times the weight
++            const char16 yl = y[8 * b + u], yh = y[8 * b + u + 4];
++            DOTS(s0, lo, yl.s0123) DOTS(s1, lo, yl.s4567) DOTS(s2, lo, yl.s89ab) DOTS(s3, lo, yl.scdef)
++            DOTS(s0, hi, yh.s0123) DOTS(s1, hi, yh.s4567) DOTS(s2, hi, yh.s89ab) DOTS(s3, hi, yh.scdef)
++        }
++#define SUM(t) r##t += convert_float4(s##t) * (dw * f[b * TM + t]);
++        EACH(SUM)
++#else
++#define HALF(X, FIRST) { \
++            float16 w = convert_float16(as_char16(X)); \
++            w.s0123 *= dw.x; w.s4567 *= dw.y; w.s89ab *= dw.z; w.scdef *= dw.w; \
++            const int i = FIRST; \
++            EACH(ADD) }
++#define ADD(t) { const float4 v = a##t[i]; r##t += (float4)(dot(w.s0123, v), dot(w.s4567, v), dot(w.s89ab, v), dot(w.scdef, v)); }
++        for (int u = 0; u < 4; ++u) {
++            const uchar16 x = q[4 * b + u];
++            HALF(x << (uchar16)(4), 8 * b + u)
++            HALF(x & (uchar16)(0xF0), 8 * b + u + 4)
++        }
++#endif
++    }
++    global float4 * to = (global float4 *) (o + o_off) + n0 / 4;
++#define STORE(t) if (m0 + t < M) to[(ulong) (m0 + t) * (N / 4)] = r##t * 0.0625f;
++    EACH(STORE)
++}
+diff -ruN a/src/ggml-opencl/kernels/norm.cl b/src/ggml-opencl/kernels/norm.cl
+--- a/src/ggml-opencl/kernels/norm.cl	2026-12-16 18:50:10
++++ b/src/ggml-opencl/kernels/norm.cl	2026-12-27 03:03:38
+@@ -83,6 +83,7 @@
+     }
+ }
+ 
++#ifndef NORM_NO_SUBGROUPS
+ //------------------------------------------------------------------------------
+ // norm_mul_add
+ //------------------------------------------------------------------------------
+@@ -162,3 +163,4 @@
+         y[i00] = mad(norm_x, w[w_idx], b[b_idx]);
+     }
+ }
++#endif // NORM_NO_SUBGROUPS
+diff -ruN a/src/ggml-opencl/ops/flash_attn.cpp b/src/ggml-opencl/ops/flash_attn.cpp
+--- a/src/ggml-opencl/ops/flash_attn.cpp	2026-12-16 18:50:10
++++ b/src/ggml-opencl/ops/flash_attn.cpp	2026-12-27 03:03:38
+@@ -3710,6 +3710,11 @@
+ 
+     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
+ 
++    if (backend_ctx->gpu_family == MALI) {
++        ggml_cl_flash_attn_mali(backend, q, k, dst);
++        return;
++    }
++
+     const int n_q = q->ne[1];
+     const int n_kv = k->ne[1];
+     const int d_head_q = q->ne[0];
+diff -ruN a/src/ggml-opencl/ops/flash_attn_mali.cpp b/src/ggml-opencl/ops/flash_attn_mali.cpp
+--- a/src/ggml-opencl/ops/flash_attn_mali.cpp	1970-01-01 09:00:00
++++ b/src/ggml-opencl/ops/flash_attn_mali.cpp	2026-12-27 03:03:38
+@@ -0,0 +1,184 @@
++#include "../cl-common.h"
++#include "../ops.h"
++
++// Attention for Mali, see docs/mali_fast.md. Between images (more than 2048 keys) the scores are small, except in the layer whose result
++// the graph names "large scores". There GGML_OPENCL_MALI_FA applies:
++//   ii  scores and values in int8 (the default)    pp  in fp16 (also where the GPU has no integer dot product)    ff  in float32
++// Everything else is exact: ff. Heads of 128, and drivers that do not allow the work-groups, use three simple kernels (split).
++// Tests: GGML_OPENCL_MALI_FA_SHORT, another number than 2048. GGML_OPENCL_MALI_FA_MOPS: at most so many million multiplications in one
++// launch (default 4000), because a GPU may end a launch that takes too long.
++enum { FF = 0, PP = 1, II = 2 };
++
++static int fa_env(const char * name, int def) { const char * e = getenv(name); return e && *e ? atoi(e) : def; }
++
++// The forms in use: matmul (which 0) i8, f32 or ggml; attention (1) ii, pp or ff.
++const char * ggml_cl_mali_form(const ggml_backend_opencl_context * ctx, int which) {
++    const char * e = getenv(which ? "GGML_OPENCL_MALI_FA" : "GGML_OPENCL_MALI_MM");
++    const std::string s = e ? e : "";
++    if (which && ctx->mali_split) return "ff";
++    if (s.empty()) return which ? ctx->mali_dot ? "ii" : "pp" : ctx->mali_dot ? "i8" : "f32";
++    for (const char * k : { which ? "ii" : "i8", which ? "pp" : "f32", which ? "ff" : "ggml" }) if (s == k) return k;
++    throw std::runtime_error(std::string("unknown ") + (which ? "attention" : "matmul") + " form " + s);
++}
++const char * ggml_backend_opencl_mali_form(ggml_backend_t backend, int which) {
++    auto * ctx = (ggml_backend_opencl_context *) backend->context;
++    return ctx->gpu_family == MALI ? ggml_cl_mali_form(ctx, which) : "";
++}
++
++static void num_(cl_kernel kr, int & a, size_t n, const void * x) { CL_CHECK(clSetKernelArg(kr, a++, n, x)); }
++template <class T> static void num(cl_kernel kr, int & a, const T & x) { num_(kr, a, sizeof(x), &x); }
++static void ten(cl_kernel kr, int & a, const ggml_tensor * t) {
++    auto * e = (ggml_tensor_extra_cl *) t->extra;
++    num(kr, a, e->data_device);
++    num(kr, a, (cl_ulong) (e->offset + t->view_offs));
++    for (int i = 1; i < 4; ++i) num(kr, a, (cl_ulong) t->nb[i]);
++}
++
++// ---- block
++struct fa_block_kernels { int mode; bool half; int queries; cl_kernel k = nullptr, q = nullptr, kv = nullptr, v = nullptr; };
++static const fa_block_kernels & block_get(ggml_backend_opencl_context * ctx, int mode, bool half) {
++    static std::vector<fa_block_kernels> all;
++    for (auto & k : all) if (k.mode == mode && k.half == half) return k;
++#ifdef GGML_OPENCL_EMBED_KERNELS
++    const std::string src {
++        #include "flash_attn_block.cl.h"
++    };
++#else
++    const std::string src = read_file("flash_attn_block.cl");
++#endif
++    fa_block_kernels f = { mode, half, mode == II ? 32 : 64 };
++    cl_int err;
++    cl_program prog = build_program_from_source(ctx, src.c_str(), ctx->kernel_compile_opts + (half ? " -D KV_HALF" : "") + " -D GQ=" + std::to_string(f.queries) + " -D MODE=" + std::to_string(mode));
++    CL_CHECK((f.k = clCreateKernel(prog, "fa_mali_block", &err), err));
++    if (mode != FF) {
++        CL_CHECK((f.q  = clCreateKernel(prog, mode == PP ? "fa_pack_q" : "fa_pack_q8", &err), err));
++        CL_CHECK((f.kv = clCreateKernel(prog, mode == PP ? "fa_pack_k" : "fa_pack_k8", &err), err));
++        CL_CHECK((f.v  = clCreateKernel(prog, mode == PP ? "fa_pack_k" : "fa_pack_v8", &err), err));
++    }
++    CL_CHECK(clReleaseProgram(prog));
++    cl_ulong local = 0;
++    CL_CHECK(clGetDeviceInfo(ctx->device, CL_DEVICE_LOCAL_MEM_SIZE, sizeof local, &local, NULL));
++    if ((int) ctx->get_kernel_workgroup_size(f.k) < f.queries * 4 || local < 20480) {
++        f.queries = 0;  // use split
++        if (mode != FF) ctx->mali_split = true;
++    }
++    all.push_back(f);
++    return all.back();
++}
++
++static cl_mem peak_buffer(ggml_backend_opencl_context * ctx) {
++    if (!ctx->prealloc_mali_peak.buffer) {
++        ctx->prealloc_mali_peak.allocate(ctx->context, 64);
++        const cl_int zero = 0;
++        CL_CHECK(clEnqueueFillBuffer(ctx->queue, ctx->prealloc_mali_peak.buffer, &zero, sizeof zero, 0, 64, 0, NULL, NULL));
++    }
++    return ctx->prealloc_mali_peak.buffer;
++}
++
++// The largest attention score since the last call, of the forms with scores in fp16 or int8; 0 if there were none. Waits for the GPU.
++float ggml_backend_opencl_mali_largest_score(ggml_backend_t backend) {
++    auto * ctx = (ggml_backend_opencl_context *) backend->context;
++    if (!ctx->prealloc_mali_peak.buffer) return 0;
++    cl_int v = 0;
++    const cl_int zero = 0;
++    CL_CHECK(clEnqueueReadBuffer(ctx->queue, ctx->prealloc_mali_peak.buffer, CL_TRUE, 0, sizeof v, &v, 0, NULL, NULL));
++    if (v) CL_CHECK(clEnqueueWriteBuffer(ctx->queue, ctx->prealloc_mali_peak.buffer, CL_TRUE, 0, sizeof zero, &zero, 0, NULL, NULL));
++    return v / 64.0f;
++}
++
++static bool fa_block(ggml_backend_opencl_context * ctx, int mode, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
++    const ggml_tensor * v = dst->src[2];
++    const fa_block_kernels f = block_get(ctx, mode, k->type == GGML_TYPE_F16);
++    if (!f.queries) return false;
++    const int n_q = q->ne[1], n_kv = k->ne[1], n_head = q->ne[2], slots = n_head * q->ne[3];
++    const float scale = ((const float *) dst->op_params)[0];
++    ggml_cl_buffer * data[3] = { &ctx->prealloc_mali_y, &ctx->prealloc_mali_k, &ctx->prealloc_mali_v }, * fac[3] = { &ctx->prealloc_mali_f, &ctx->prealloc_mali_fk, &ctx->prealloc_mali_fv };
++    ctx->mali_q8_of = nullptr;  // the matmul's tokens were in the same buffers
++    const ggml_tensor * t[3] = { q, k, v };
++    const cl_kernel pack[3] = { f.q, f.kv, f.v };
++    for (int i = 0; i < 3; ++i) {
++        const int n = t[i]->ne[1], n4 = (n + 3) / 4 * 4;
++        // whole blocks of 64 for the values
++        data[i]->allocate(ctx->context, mode == FF ? 64 : (size_t) slots * (i == 2 ? (n + 63) / 64 * 64 : n4) * 64 * (mode == PP ? 2 : 1));
++        fac[i]->allocate(ctx->context, mode == II ? (size_t) slots * (n4 + 64) * sizeof(float) : 64);
++        if (mode == FF) continue;
++        int a = 0;
++        ten(pack[i], a, t[i]); num(pack[i], a, data[i]->buffer); num(pack[i], a, fac[i]->buffer); num(pack[i], a, n); num(pack[i], a, n_head);
++        const bool blocks = i == 2 && mode == II;
++        size_t g[] = { blocks ? (size_t) ((n + 63) / 64 + 3) / 4 * 4 : (size_t) (n4 + 15) / 16 * 16, (size_t) slots }, l[] = { blocks ? 4u : 16u, 1 };
++        ctx->enqueue_ndrange_kernel(pack[i], 2, g, l, dst);
++    }
++    const double one = (double) n_q * n_kv * 128;
++    const int step = std::max(1, std::min(slots, (int) (1e6 * fa_env("GGML_OPENCL_MALI_FA_MOPS", 4000) / one)));
++    const cl_mem peak = peak_buffer(ctx);
++    for (int h0 = 0; h0 < slots; h0 += step) {
++        int a = 0;
++        ten(f.k, a, q); ten(f.k, a, k); ten(f.k, a, v); ten(f.k, a, dst);
++        for (int i = 0; i < 3; ++i) { num(f.k, a, data[i]->buffer); num(f.k, a, fac[i]->buffer); }
++        num(f.k, a, peak); num(f.k, a, n_q); num(f.k, a, n_kv); num(f.k, a, n_head); num(f.k, a, h0); num(f.k, a, scale);
++        size_t l[] = { (size_t) f.queries * 4, 1 }, g[] = { (size_t) (n_q + f.queries - 1) / f.queries * l[0], (size_t) std::min(step, slots - h0) };
++        ctx->enqueue_ndrange_kernel(f.k, 2, g, l, dst);
++    }
++    return true;
++}
++
++// ---- split
++struct fa_split_kernels { int dk, dv; bool half; cl_kernel k[3]; };
++static const fa_split_kernels & split_get(ggml_backend_opencl_context * ctx, int dk, int dv, bool half) {
++    static std::vector<fa_split_kernels> all;
++    for (auto & f : all) if (f.dk == dk && f.dv == dv && f.half == half) return f;
++#ifdef GGML_OPENCL_EMBED_KERNELS
++    const std::string src {
++        #include "flash_attn_mali.cl.h"
++    };
++#else
++    const std::string src = read_file("flash_attn_mali.cl");
++#endif
++    fa_split_kernels f = { dk, dv, half, {} };
++    cl_int err;
++    cl_program prog = build_program_from_source(ctx, src.c_str(), ctx->kernel_compile_opts + " -D DK=" + std::to_string(dk) + " -D DV=" + std::to_string(dv) + (half ? " -D KV_HALF" : ""));
++    CL_CHECK((f.k[0] = clCreateKernel(prog, "fa_mali_scores", &err), err));
++    CL_CHECK((f.k[1] = clCreateKernel(prog, "fa_mali_softmax", &err), err));
++    CL_CHECK((f.k[2] = clCreateKernel(prog, "fa_mali_values", &err), err));
++    CL_CHECK(clReleaseProgram(prog));
++    all.push_back(f);
++    return all.back();
++}
++
++void ggml_cl_flash_attn_mali(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst) {
++    auto * ctx = (ggml_backend_opencl_context *) backend->context;
++    const ggml_tensor * v = dst->src[2];
++    const int dk = q->ne[0], dv = v->ne[0], n_q = q->ne[1], n_kv = k->ne[1], n_head = q->ne[2], slots = n_head * q->ne[3];
++    const std::string form = ggml_cl_mali_form(ctx, 1);
++    const bool exact = n_kv <= fa_env("GGML_OPENCL_MALI_FA_SHORT", 2048) || !strcmp(dst->name, "large scores");
++    if (dk == 64 && fa_block(ctx, exact || form == "ff" ? FF : form == "pp" ? PP : II, q, k, dst)) {
++        return;
++    }
++    const float scale = ((const float *) dst->op_params)[0];
++    const fa_split_kernels f = split_get(ctx, dk, dv, k->type == GGML_TYPE_F16);
++    const double one = (double) n_q * n_kv * (dk + dv);
++    const size_t rows = (n_q + 3) / 4 * 4, cols = (n_kv + 3) / 4 * 4, bytes = rows * cols * 4;
++    // heads per launch; at most 64 MB of scores, or one head
++    int step = std::max(1, std::min(slots, (int) (1e6 * fa_env("GGML_OPENCL_MALI_FA_MOPS", 4000) / one)));
++    step = std::max(1, std::min<int>(step, (int) ((size_t(64) << 20) / bytes)));
++    ctx->prealloc_fa_kq.allocate(ctx->context, bytes * step);
++    const cl_mem s = ctx->prealloc_fa_kq.buffer;
++    for (int h0 = 0; h0 < slots; h0 += step) {
++        const size_t n = std::min(step, slots - h0);
++        int a = 0;
++        cl_kernel kr = f.k[0];
++        ten(kr, a, q); ten(kr, a, k);
++        num(kr, a, s); num(kr, a, n_q); num(kr, a, n_kv); num(kr, a, n_head); num(kr, a, h0); num(kr, a, scale);
++        size_t g0[] = { (rows / 4 + 3) / 4 * 4, (cols / 4 + 3) / 4 * 4, n }, l0[] = { 4, 4, 1 };
++        ctx->enqueue_ndrange_kernel(kr, 3, g0, l0, dst);
++        a = 0; kr = f.k[1];
++        num(kr, a, s); num(kr, a, n_q); num(kr, a, n_kv);
++        size_t g1[] = { (size_t) (n_q + 15) / 16 * 16, n }, l1[] = { 16, 1 };
++        ctx->enqueue_ndrange_kernel(kr, 2, g1, l1, dst);
++        a = 0; kr = f.k[2];
++        num(kr, a, s); ten(kr, a, v); ten(kr, a, dst);
++        num(kr, a, n_q); num(kr, a, n_kv); num(kr, a, n_head); num(kr, a, h0);
++        size_t g2[] = { (rows / 4 + 3) / 4 * 4, (size_t) (dv / 4 + 3) / 4 * 4, n }, l2[] = { 4, 4, 1 };
++        ctx->enqueue_ndrange_kernel(kr, 3, g2, l2, dst);
++    }
++}
+diff -ruN a/src/ggml-opencl/ops/gated_delta_net.cpp b/src/ggml-opencl/ops/gated_delta_net.cpp
+--- a/src/ggml-opencl/ops/gated_delta_net.cpp	2026-12-16 18:50:10
++++ b/src/ggml-opencl/ops/gated_delta_net.cpp	2026-12-27 03:03:38
+@@ -18,7 +18,7 @@
+         const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 : -1;
+         if (sg_size < 0) {
+             GGML_LOG_ERROR("Unsupported GPU Family: only Adreno and Intel are supported.\n");
+-            exit(1);
++            ggml_cl_fail("device or platform choice", -1, __FILE__, __LINE__);
+         }
+ 
+         for (int si = 0; si < 4; si++) {
+@@ -279,7 +279,7 @@
+     const int sg_size = backend_ctx->gpu_family == GPU_FAMILY::ADRENO ? 64 : backend_ctx->gpu_family == GPU_FAMILY::INTEL ? 32 : -1;
+     if (sg_size < 0) {
+         GGML_LOG_ERROR("Unsupported GPU Family: only Adreno and Intel are supported.\n");
+-        exit(1);
++        ggml_cl_fail("device or platform choice", -1, __FILE__, __LINE__);
+     }
+ 
+     // For the subgroup-shuffle kernel, we can safely prefer 8 lanes/column for S_v>=128
+diff -ruN a/src/ggml-opencl/ops/mali_fuse.cpp b/src/ggml-opencl/ops/mali_fuse.cpp
+--- a/src/ggml-opencl/ops/mali_fuse.cpp	1970-01-01 09:00:00
++++ b/src/ggml-opencl/ops/mali_fuse.cpp	2026-12-27 03:03:38
+@@ -0,0 +1,84 @@
++#include "../cl-common.h"
++#include "../ops.h"
++
++// Mali: norm * scale + bias (3 nodes), and the rotary position (6 nodes: two halves swapped, two products, a sum) in one kernel each.
++static bool f32_all(std::initializer_list<const ggml_tensor *> t) {
++    for (auto * x : t) if (!x || x->type != GGML_TYPE_F32 || x->nb[0] != 4) return false;
++    return true;
++}
++static bool is_row(const ggml_tensor * t, int64_t n) { return t->ne[0] == n && ggml_nrows(t) == 1; }
++
++// The result must lie exactly on the input or clear of it: the kernels read a row, or the same place, before they write it.
++static bool same_or_apart(const ggml_tensor * x, const ggml_tensor * y) {
++    const auto * a = (const ggml_tensor_extra_cl *) x->extra, * b = (const ggml_tensor_extra_cl *) y->extra;
++    if (a->data_device != b->data_device) return true;
++    const size_t p = a->offset + x->view_offs, q = b->offset + y->view_offs;
++    if (p == q && ggml_are_same_shape(x, y) && ggml_are_same_stride(x, y)) return true;
++    return p + ggml_nbytes(x) <= q || q + ggml_nbytes(y) <= p;
++}
++
++static void load(ggml_backend_opencl_context * ctx) {
++    if (ctx->mali_norm) return;
++#ifdef GGML_OPENCL_EMBED_KERNELS
++    const std::string src {
++        #include "mali_fuse.cl.h"
++    };
++#else
++    const std::string src = read_file("mali_fuse.cl");
++#endif
++    cl_int err;
++    cl_program prog = build_program_from_source(ctx, src.c_str(), ctx->kernel_compile_opts);
++    CL_CHECK((ctx->mali_norm = clCreateKernel(prog, "mali_norm", &err), err));
++    CL_CHECK((ctx->mali_rope = clCreateKernel(prog, "mali_rope", &err), err));
++    CL_CHECK(clReleaseProgram(prog));
++}
++
++int ggml_cl_mali_fuse(ggml_backend_opencl_context * ctx, const ggml_cgraph * g, int i) {
++    const auto num = [](cl_kernel kr, int & a, const auto & x) { CL_CHECK(clSetKernelArg(kr, a++, sizeof(x), &x)); };
++    const auto at = [&](cl_kernel kr, int & a, const ggml_tensor * t) {
++        auto * e = (ggml_tensor_extra_cl *) t->extra;
++        num(kr, a, e->data_device); num(kr, a, (cl_ulong) (e->offset + t->view_offs));
++    };
++    const auto strides = [&](cl_kernel kr, int & a, const ggml_tensor * t) { for (int d = 1; d < 4; ++d) num(kr, a, (cl_ulong) t->nb[d]); };
++    const auto once = [&](int n) { return ggml_node_get_use_count(g, n) == 1 && !(g->nodes[n]->flags & GGML_TENSOR_FLAG_OUTPUT); };
++    ggml_tensor ** n = g->nodes + i;
++
++    if (n[0]->op == GGML_OP_NORM && i + 2 < g->n_nodes && n[1]->op == GGML_OP_MUL && n[2]->op == GGML_OP_ADD) {
++        const ggml_tensor * x = n[0]->src[0], * w = n[1]->src[1], * b = n[2]->src[1];
++        ggml_tensor * y = n[2];
++        if (n[1]->src[0] != n[0] || n[2]->src[0] != n[1] || !once(i) || !once(i + 1) || !f32_all({ x, w, b, y }) || x->ne[0] % 4 ||
++            !is_row(w, x->ne[0]) || !is_row(b, x->ne[0]) || !same_or_apart(x, y)) return 0;
++        load(ctx);
++        cl_kernel k = ctx->mali_norm;
++        int a = 0;
++        float eps;
++        memcpy(&eps, n[0]->op_params, sizeof eps);
++        const cl_int n0 = x->ne[0], n1 = x->ne[1];
++        at(k, a, x); strides(k, a, x); at(k, a, w); at(k, a, b); at(k, a, y); strides(k, a, y); num(k, a, n0); num(k, a, n1); num(k, a, eps);
++        size_t gl[] = { (size_t) (n1 + 15) / 16 * 16, (size_t) x->ne[2], (size_t) x->ne[3] }, l[] = { 16, 1, 1 };
++        ctx->enqueue_ndrange_kernel(k, 3, gl, l, y);
++        return 3;
++    }
++
++    if (n[0]->op == GGML_OP_MUL && i + 5 < g->n_nodes && n[1]->op == GGML_OP_VIEW && n[2]->op == GGML_OP_VIEW && n[3]->op == GGML_OP_CONCAT && n[4]->op == GGML_OP_MUL && n[5]->op == GGML_OP_ADD) {
++        const ggml_tensor * x = n[0]->src[0], * c = n[0]->src[1], * s = n[4]->src[1];
++        ggml_tensor * y = n[5];
++        const auto half = [&](const ggml_tensor * v, size_t off) {
++            return v->src[0] == x && v->ne[0] * 2 == x->ne[0] && v->ne[1] == x->ne[1] && v->ne[2] == x->ne[2] && v->ne[3] == x->ne[3] &&
++                   v->nb[1] == x->nb[1] && v->nb[2] == x->nb[2] && v->nb[3] == x->nb[3] && v->view_offs == x->view_offs + off;
++        };
++        if (!f32_all({ x, c, s, y }) || x->ne[0] % 8 || x->ne[1] % 16 || ggml_get_op_params_i32(n[3], 0) != 0 || n[3]->src[0] != n[1] || n[3]->src[1] != n[2] ||
++            !half(n[1], x->ne[0] * 2) || !half(n[2], 0) || n[4]->src[0] != n[3] || y->src[0] != n[0] || y->src[1] != n[4] ||
++            !once(i) || !once(i + 1) || !once(i + 2) || !once(i + 3) || !once(i + 4) ||
++            c->ne[0] != x->ne[0] || c->ne[1] != 1 || c->ne[2] != x->ne[2] || c->ne[3] != 1 || !ggml_are_same_shape(c, s) || c->nb[2] != s->nb[2] || !same_or_apart(x, y)) return 0;
++        load(ctx);
++        cl_kernel k = ctx->mali_rope;
++        int a = 0;
++        const cl_int n0 = x->ne[0];
++        at(k, a, x); strides(k, a, x); at(k, a, c); at(k, a, s); num(k, a, (cl_ulong) c->nb[2]); at(k, a, y); strides(k, a, y); num(k, a, n0);
++        size_t gl[] = { (size_t) x->ne[1], (size_t) x->ne[2], (size_t) x->ne[3] }, l[] = { 16, 1, 1 };
++        ctx->enqueue_ndrange_kernel(k, 3, gl, l, y);
++        return 6;
++    }
++    return 0;
++}
+diff -ruN a/src/ggml-opencl/ops/mali_profile.cpp b/src/ggml-opencl/ops/mali_profile.cpp
+--- a/src/ggml-opencl/ops/mali_profile.cpp	1970-01-01 09:00:00
++++ b/src/ggml-opencl/ops/mali_profile.cpp	2026-12-27 03:03:38
+@@ -0,0 +1,100 @@
++#include "../cl-common.h"
++
++#include <chrono>
++
++// GGML_OPENCL_PROFILE=<file>: where the time of a run goes. Sums only, so a long run costs no memory. An operation is all launches in
++// a row for one result tensor; the arithmetic (multiplications) is counted for matmul and attention.
++namespace {
++struct sum { double ns = 0, first = 0, mults = 0; long launches = 0, ops = 0; };
++struct pending { cl_event evt; std::string kernel, op; double mults; bool start; };
++struct state {
++    std::vector<pending> open;
++    std::map<std::string, sum> kernels, ops;
++    const ggml_tensor * last = nullptr;
++    double host[4] = {}, wall0 = 0, gpu0 = 0, gpu1 = 0, busy = 0, gap_in = 0, gap_between = 0, bytes[4] = {};
++    long calls[4] = {}, batches = 0;
++} S;
++double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
++std::string shape(const ggml_tensor * t) {
++    std::string r;
++    for (int i = 0; i < ggml_n_dims(t); ++i) r += (i ? "x" : "") + std::to_string(t->ne[i]);
++    return r + (t->type == GGML_TYPE_F32 ? "" : std::string(" ") + ggml_type_name(t->type));
++}
++}  // namespace
++
++bool ggml_cl_profile() {
++    static const bool on = [] { const char * e = getenv("GGML_OPENCL_PROFILE"); return e && *e; }();
++    return on;
++}
++
++ggml_cl_profile_host::ggml_cl_profile_host(int w, size_t b) : what(w), bytes(b), t0(ggml_cl_profile() ? now() : 0) {}
++ggml_cl_profile_host::~ggml_cl_profile_host() {
++    if (!t0) return;
++    S.host[what] += now() - t0; S.calls[what]++; S.bytes[what] += bytes;
++}
++
++void ggml_cl_profile_launch(cl_command_queue queue, cl_kernel kernel, cl_uint dim, const size_t * global, const size_t * local, const ggml_tensor * t) {
++    if (!S.wall0) S.wall0 = now();
++    char name[128] = "?";
++    clGetKernelInfo(kernel, CL_KERNEL_FUNCTION_NAME, sizeof(name) - 1, name, NULL);
++    pending p;
++    p.kernel = name;
++    p.kernel += "  local";
++    if (local) for (cl_uint i = 0; i < dim; ++i) p.kernel += (i ? "x" : " ") + std::to_string(local[i]);
++    else p.kernel += " by the driver";
++    p.op = ggml_op_desc(t);
++    for (int i = 0; i < 3 && t->src[i]; ++i) p.op += (i ? " * " : " ") + shape(t->src[i]);
++    p.start = t != S.last;
++    S.last = t;
++    p.mults = 0;
++    const ggml_tensor * a = t->src[0], * b = t->src[1];
++    if (p.start && t->op == GGML_OP_MUL_MAT) p.mults = (double) a->ne[0] * a->ne[1] * ggml_nrows(b);
++    if (p.start && t->op == GGML_OP_FLASH_ATTN_EXT) p.mults = (double) ggml_nrows(a) * b->ne[1] * (a->ne[0] + t->src[2]->ne[0]);
++    CL_CHECK(clEnqueueNDRangeKernel(queue, kernel, dim, NULL, global, local, 0, NULL, &p.evt));
++    S.open.push_back(p);
++}
++
++void ggml_cl_profile_drain() {
++    if (S.open.empty()) return;
++    bool first = true;
++    for (auto & p : S.open) {
++        cl_ulong s = 0, e = 0;
++        CL_CHECK(clWaitForEvents(1, &p.evt));
++        CL_CHECK(clGetEventProfilingInfo(p.evt, CL_PROFILING_COMMAND_START, sizeof s, &s, NULL));
++        CL_CHECK(clGetEventProfilingInfo(p.evt, CL_PROFILING_COMMAND_END, sizeof e, &e, NULL));
++        CL_CHECK(clReleaseEvent(p.evt));
++        const double t = (double) e - (double) s;
++        for (auto * m : { &S.kernels[p.kernel], &S.ops[p.op] }) { m->ns += t; m->launches++; m->ops += p.start; m->mults += p.mults; }
++        if (!S.gpu0) S.gpu0 = (double) s;
++        else (first ? S.gap_between : S.gap_in) += std::max(0.0, (double) s - S.gpu1);
++        S.gpu1 = std::max(S.gpu1, (double) e);
++        S.busy += t;
++        first = false;
++    }
++    S.open.clear();
++    S.last = nullptr;
++    S.batches++;
++}
++
++void ggml_cl_profile_write() {
++    if (!ggml_cl_profile()) return;
++    ggml_cl_profile_drain();
++    FILE * f = fopen(getenv("GGML_OPENCL_PROFILE"), "w");
++    if (!f) return;
++    const double wall = S.wall0 ? now() - S.wall0 : 0;
++    fprintf(f, "wall time since the first launch %.3f s; GPU: from first start to last end %.3f s, busy %.3f s, idle inside a graph %.3f s, between graphs %.3f s\n",
++            wall, (S.gpu1 - S.gpu0) * 1e-9, S.busy * 1e-9, S.gap_in * 1e-9, S.gap_between * 1e-9);
++    fprintf(f, "CPU: launching %.3f s (%ld graphs, %ld batches waited for), waiting %.3f s, uploads %.3f s (%ld, %.0f MB), reading back %.3f s (%ld, %.0f MB)\n",
++            S.host[0], S.calls[0], S.batches, S.host[1], S.host[2], S.calls[2], S.bytes[2] / 1e6, S.host[3], S.calls[3], S.bytes[3] / 1e6);
++    for (auto * m : { &S.ops, &S.kernels }) {
++        fprintf(f, "\n%9s %6s %8s %8s %9s %9s  %s\n", "seconds", "share", "count", "launches", "ms each", "G mult/s", m == &S.ops ? "operation" : "kernel");
++        std::vector<std::pair<std::string, sum>> v(m->begin(), m->end());
++        std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.ns > b.second.ns; });
++        for (auto & [n, x] : v) {
++            fprintf(f, "%9.3f %5.1f%% %8ld %8ld %9.3f ", x.ns * 1e-9, 100 * x.ns / std::max(1.0, S.busy), x.ops, x.launches, x.ns * 1e-6 / std::max(1L, x.ops));
++            if (x.mults > 0) fprintf(f, "%9.1f", x.mults / x.ns); else fprintf(f, "%9s", "");
++            fprintf(f, "  %s\n", n.c_str());
++        }
++    }
++    fclose(f);
++}
+diff -ruN a/src/ggml-opencl/ops/mul_mat.cpp b/src/ggml-opencl/ops/mul_mat.cpp
+--- a/src/ggml-opencl/ops/mul_mat.cpp	2026-12-16 18:50:10
++++ b/src/ggml-opencl/ops/mul_mat.cpp	2026-12-27 03:03:38
+@@ -37,6 +37,32 @@
+     return " -DBK=" + std::to_string(bk) + " -DLM_HALF=" + std::to_string(half ? 1 : 0);
+ }
+ 
++// The two general matmuls the Mali path uses. They work on tiles in local memory, without subgroups or images.
++void ggml_cl_load_kernels_mul_mat_mali(ggml_backend_opencl_context * backend_ctx) {
++    cl_int err;
++#ifdef GGML_OPENCL_EMBED_KERNELS
++    const std::string src_f32 {
++        #include "mul_mm_f32_f32_l4_lm.cl.h"
++    };
++    const std::string src_q4_0 {
++        #include "mul_mm_q4_0_f32_l4_lm.cl.h"
++    };
++#else
++    const std::string src_f32  = read_file("mul_mm_f32_f32_l4_lm.cl");
++    const std::string src_q4_0 = read_file("mul_mm_q4_0_f32_l4_lm.cl");
++#endif
++    cl_program prog = build_program_from_source(backend_ctx, src_f32.c_str(), backend_ctx->kernel_compile_opts);
++    CL_CHECK((backend_ctx->mul_mat.kernel_mul_mm_f32_f32_l4_lm = clCreateKernel(prog, "kernel_mul_mm_f32_f32_l4_lm", &err), err));
++    CL_CHECK(clReleaseProgram(prog));
++    prog = build_program_from_source(backend_ctx, src_q4_0.c_str(), backend_ctx->kernel_compile_opts);
++    CL_CHECK((backend_ctx->mul_mat.kernel_mul_mm_q4_0_f32_l4_lm = clCreateKernel(prog, "kernel_mul_mm_q4_0_f32_l4_lm", &err), err));
++    CL_CHECK(clReleaseProgram(prog));
++    if (backend_ctx->get_kernel_workgroup_size(backend_ctx->mul_mat.kernel_mul_mm_f32_f32_l4_lm)  < 128 ||
++        backend_ctx->get_kernel_workgroup_size(backend_ctx->mul_mat.kernel_mul_mm_q4_0_f32_l4_lm) < 128) {
++        ggml_cl_fail("matmul: the driver allows work-groups of less than 128", CL_INVALID_WORK_GROUP_SIZE, __FILE__, __LINE__);
++    }
++}
++
+ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx) {
+     cl_int err;
+     const std::string & compile_opts = backend_ctx->kernel_compile_opts;
+@@ -2684,7 +2710,7 @@
+     GGML_TENSOR_LOCALS(int, ne1, src1, ne);
+     GGML_TENSOR_LOCALS(int, ne,  dst,  ne);
+ 
+-    if (ne11 < 32) {
++    if (ne11 < 32 && ((ggml_backend_opencl_context *) backend->context)->gpu_family != MALI) {
+         return false;
+     }
+     if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) {
+@@ -6107,6 +6133,13 @@
+     const enum ggml_type src1t = src1->type;
+ 
+     ggml_backend_opencl_context *backend_ctx = (ggml_backend_opencl_context *)backend->context;
++
++    if (backend_ctx->gpu_family == MALI) {  // shapes and types were checked by ggml_cl_mali_supports_op()
++        const bool ok = src0t == GGML_TYPE_Q4_0 ? ggml_cl_mul_mm_mali(backend, src0, src1, dst) || ggml_cl_mm_q4_0_f32(backend, src0, src1, dst)
++                                                : ggml_cl_mm_f32_f32(backend, src0, src1, dst);
++        GGML_ASSERT(ok);
++        return;
++    }
+ 
+     if (ggml_cl_mul_mat_can_use_fwht(backend_ctx, dst)) {
+         ggml_cl_fwht(backend, src1, dst);
+diff -ruN a/src/ggml-opencl/ops/mul_mm_mali.cpp b/src/ggml-opencl/ops/mul_mm_mali.cpp
+--- a/src/ggml-opencl/ops/mul_mm_mali.cpp	1970-01-01 09:00:00
++++ b/src/ggml-opencl/ops/mul_mm_mali.cpp	2026-12-27 03:03:38
+@@ -0,0 +1,80 @@
++#include "../cl-common.h"
++#include "../ops.h"
++
++// q4_0 matmul for Mali, see kernels/mul_mm_mali.cl and docs/mali_fast.md. GGML_OPENCL_MALI_MM: i8 (default), f32 (where the GPU has no
++// integer dot product; exact) or ggml (ggml's kernel, for comparison). It must be set before the weights are uploaded: they get another layout.
++bool ggml_cl_mali_mm_layout(const ggml_backend_opencl_context * ctx, const ggml_tensor * t) {
++    return strcmp(ggml_cl_mali_form(ctx, 0), "ggml") && t->ne[1] % 4 == 0 && t->ne[0] % 32 == 0 && t->ne[2] == 1 && t->ne[3] == 1;
++}
++
++// Blocks of 18 bytes to the layout described in the kernel; d and q as large as in ggml's own layout.
++void ggml_cl_mali_mm_convert(const ggml_tensor * t, const uint8_t * src, uint8_t * d, uint8_t * q) {
++    const int64_t B = t->ne[0] / 32;
++    for (int64_t g = 0; g < t->ne[1] / 4; ++g) {
++        for (int64_t b = 0; b < B; ++b) {
++            for (int r = 0; r < 4; ++r) {
++                const uint8_t * s = src + ((4 * g + r) * B + b) * 18;
++                memcpy(d + ((g * B + b) * 4 + r) * 2, s, 2);
++                for (int u = 0; u < 4; ++u) for (int c = 0; c < 4; ++c) q[(g * B + b) * 64 + u * 16 + r * 4 + c] = s[2 + 4 * u + c] ^ 0x88;
++            }
++        }
++    }
++}
++
++struct mm_kernels { cl_kernel mm = nullptr, q8 = nullptr; };
++static const mm_kernels & mm_get(ggml_backend_opencl_context * ctx, bool int8) {
++    static mm_kernels all[2];
++    mm_kernels & k = all[int8];
++    if (k.mm) return k;
++#ifdef GGML_OPENCL_EMBED_KERNELS
++    const std::string src {
++        #include "mul_mm_mali.cl.h"
++    };
++#else
++    const std::string src = read_file("mul_mm_mali.cl");
++#endif
++    cl_int err;
++    cl_program prog = build_program_from_source(ctx, src.c_str(), ctx->kernel_compile_opts + (int8 ? " -D INT8" : ""));
++    if (int8) CL_CHECK((k.q8 = clCreateKernel(prog, "mm_mali_q8", &err), err));
++    CL_CHECK((k.mm = clCreateKernel(prog, "mm_mali", &err), err));
++    CL_CHECK(clReleaseProgram(prog));
++    return k;
++}
++
++bool ggml_cl_mul_mm_mali(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
++    const auto * w = (const ggml_tensor_extra_cl_q4_0 *) (src0->view_src ? src0->view_src : src0)->extra;
++    if (!w->mali) return false;
++    if (src0->view_src) ggml_cl_fail("matmul: a view of weights in our layout", CL_INVALID_VALUE, __FILE__, __LINE__);
++    auto * ctx = (ggml_backend_opencl_context *) backend->context;
++    const bool int8 = !strcmp(ggml_cl_mali_form(ctx, 0), "i8");
++    const mm_kernels & k = mm_get(ctx, int8);
++    const auto * a = (const ggml_tensor_extra_cl *) src1->extra;
++    const auto * o = (const ggml_tensor_extra_cl *) dst->extra;
++    const int K = src0->ne[0], N = src0->ne[1], M = ggml_nrows(src1), tm = int8 ? 4 : 3, groups = (M + tm - 1) / tm;
++    const cl_ulong a_off = a->offset + src1->view_offs, o_off = o->offset + dst->view_offs;
++    const auto arg = [](cl_kernel kr, int & i, const auto & x) { CL_CHECK(clSetKernelArg(kr, i++, sizeof(x), &x)); };
++    int i = 0;
++    arg(k.mm, i, w->q); arg(k.mm, i, w->d);
++    if (int8) {
++        ctx->prealloc_mali_y.allocate(ctx->context, (size_t) groups * tm * K);
++        ctx->prealloc_mali_f.allocate(ctx->context, (size_t) groups * tm * (K / 32) * sizeof(float));
++        if (ctx->mali_q8_of != src1) {  // the matmuls for q and kv have the same tokens
++            int j = 0;
++            arg(k.q8, j, a->data_device); arg(k.q8, j, a_off); arg(k.q8, j, ctx->prealloc_mali_y.buffer); arg(k.q8, j, ctx->prealloc_mali_f.buffer);
++            arg(k.q8, j, K); arg(k.q8, j, M);
++            size_t g[] = { (size_t) (K / 32 + 15) / 16 * 16, (size_t) groups * tm }, l[] = { 16, 1 };
++            ctx->enqueue_ndrange_kernel(k.q8, 2, g, l, dst);
++            ctx->mali_q8_of = src1;
++        }
++        arg(k.mm, i, ctx->prealloc_mali_y.buffer); arg(k.mm, i, ctx->prealloc_mali_f.buffer);
++    } else {
++        arg(k.mm, i, a->data_device); arg(k.mm, i, a_off);
++    }
++    arg(k.mm, i, o->data_device); arg(k.mm, i, o_off);
++    arg(k.mm, i, K); arg(k.mm, i, N); arg(k.mm, i, M);
++    // the fastest of the shapes tried on a G710: 2 x 8 for int8 (4 x 4 takes 1.5 times as long), 4 x 4 for float32
++    size_t l[2] = { int8 ? 2u : 4u, int8 ? 8u : 4u }, g[2] = { (size_t) N / 4, (size_t) groups };
++    for (int d = 0; d < 2; ++d) g[d] = (g[d] + l[d] - 1) / l[d] * l[d];
++    ctx->enqueue_ndrange_kernel(k.mm, 2, g, l, dst);
++    return true;
++}
+diff -ruN a/src/ggml-opencl/ops/norm.cpp b/src/ggml-opencl/ops/norm.cpp
+--- a/src/ggml-opencl/ops/norm.cpp	2026-12-16 18:50:10
++++ b/src/ggml-opencl/ops/norm.cpp	2026-12-27 03:03:38
+@@ -14,10 +14,13 @@
+         const std::string kernel_src = read_file("norm.cl");
+ #endif
+         cl_program prog =
+-            build_program_from_source(backend_ctx, kernel_src.c_str(), compile_opts);
++            build_program_from_source(backend_ctx, kernel_src.c_str(),
++                backend_ctx->gpu_family == MALI ? compile_opts + " -D NORM_NO_SUBGROUPS" : compile_opts);
+ 
+         CL_CHECK((backend_ctx->norm.kernel_norm         = clCreateKernel(prog, "kernel_norm", &err), err));
+-        CL_CHECK((backend_ctx->norm.kernel_norm_mul_add = clCreateKernel(prog, "kernel_norm_mul_add", &err), err));
++        if (backend_ctx->gpu_family != MALI) {
++            CL_CHECK((backend_ctx->norm.kernel_norm_mul_add = clCreateKernel(prog, "kernel_norm_mul_add", &err), err));
++        }
+         CL_CHECK(clReleaseProgram(prog));
+         GGML_LOG_CONT(".");
+     }
+diff -ruN a/src/ggml-opencl/ops.h b/src/ggml-opencl/ops.h
+--- a/src/ggml-opencl/ops.h	2026-12-16 18:50:10
++++ b/src/ggml-opencl/ops.h	2026-12-27 03:03:38
+@@ -921,6 +921,12 @@
+ };
+ 
+ void ggml_cl_init_fa_dims_table();
++bool ggml_cl_mul_mm_mali(ggml_backend_t backend, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);  // false: use ggml's kernel
++const char * ggml_cl_mali_form(const ggml_backend_opencl_context * ctx, int which);  // 0: matmul, 1: attention between images
++bool ggml_cl_mali_mm_layout(const ggml_backend_opencl_context * ctx, const ggml_tensor * weights);  // are they wanted in our layout?
++void ggml_cl_mali_mm_convert(const ggml_tensor * weights, const uint8_t * src, uint8_t * d, uint8_t * q);
++int ggml_cl_mali_fuse(ggml_backend_opencl_context * ctx, const ggml_cgraph * graph, int i);  // how many nodes from i on it did in one kernel, 0 = none
++void ggml_cl_flash_attn_mali(ggml_backend_t backend, const ggml_tensor * q, const ggml_tensor * k, ggml_tensor * dst);
+ bool ggml_opencl_supports_fa_prefill_512(ggml_backend_opencl_context * backend_ctx, const ggml_tensor * op);
+ bool ggml_opencl_ensure_fa_f32_f16_vec_512(ggml_backend_opencl_context * backend_ctx);
+ bool use_fa_bin_kernels_prefill(
+@@ -1085,6 +1091,7 @@
+ void ggml_cl_load_kernels_timestep_embedding(ggml_backend_opencl_context * backend_ctx);
+ void ggml_cl_load_kernels_flash_attn(ggml_backend_opencl_context * backend_ctx);
+ void ggml_cl_load_kernels_mul_mat(ggml_backend_opencl_context * backend_ctx);
++void ggml_cl_load_kernels_mul_mat_mali(ggml_backend_opencl_context * backend_ctx);
+ void ggml_cl_load_kernels_mul_mat_adreno(ggml_backend_opencl_context * backend_ctx);
+ void ggml_cl_load_kernels_conv_2d(ggml_backend_opencl_context * backend_ctx);
+ void ggml_cl_load_kernels_conv_2d_dw(ggml_backend_opencl_context * backend_ctx);
+diff -ruN a/src/ggml-opencl/repack.cpp b/src/ggml-opencl/repack.cpp
+--- a/src/ggml-opencl/repack.cpp	2026-12-16 18:50:10
++++ b/src/ggml-opencl/repack.cpp	2026-12-27 03:03:38
+@@ -179,6 +179,7 @@
+ }
+ 
+ void ggml_backend_opencl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    ggml_cl_profile_host profile(2, size);
+     ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) buffer->buft->device->context;
+     ggml_backend_opencl_context * backend_ctx = dev_ctx->backend_ctx;
+ 
+@@ -1104,6 +1105,26 @@
+             extra_orig->data_device, CL_MEM_READ_WRITE,
+             CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
+         CL_CHECK(err);
++
++        if (backend_ctx->gpu_family == GPU_FAMILY::MALI) {
++            // Same split as kernel_convert_block_q4_0, done here: cvt.cl holds a hundred other kernels.
++            const size_t    n   = size_d / sizeof(ggml_fp16_t);
++            const uint8_t * src = (const uint8_t *) data;
++            std::vector<uint8_t> d(size_d), q(size_q);
++            extra->mali = ggml_cl_mali_mm_layout(backend_ctx, tensor);
++            if (extra->mali) {
++                ggml_cl_mali_mm_convert(tensor, src, d.data(), q.data());
++            } else for (size_t i = 0; i < n; ++i, src += 18) {
++                memcpy(&d[2 * i], src, 2);
++                memcpy(&q[16 * i], src + 2, 16);
++            }
++            CL_CHECK(clReleaseMemObject(data_device));
++            CL_CHECK(clEnqueueWriteBuffer(queue, extra->d, CL_TRUE, 0, size_d, d.data(), 0, NULL, NULL));
++            CL_CHECK(clEnqueueWriteBuffer(queue, extra->q, CL_TRUE, 0, size_q, q.data(), 0, NULL, NULL));
++            tensor->extra = extra;
++            ctx->q4_0_soa_tensors.insert(tensor);
++            return;
++        }
+ 
+ #ifdef GGML_OPENCL_USE_ADRENO_KERNELS
+         // Adreno moe q4_0 kernel needs special transpose and unshuffling
+diff -ruN a/src/ggml-opencl/unpack.cpp b/src/ggml-opencl/unpack.cpp
+--- a/src/ggml-opencl/unpack.cpp	2026-12-16 18:50:10
++++ b/src/ggml-opencl/unpack.cpp	2026-12-27 03:03:38
+@@ -27,6 +27,7 @@
+ }
+ 
+ void ggml_backend_opencl_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
++    ggml_cl_profile_host profile(3, size);
+     GGML_ASSERT(tensor->extra);
+ 
+     ggml_backend_opencl_device_context * dev_ctx = (ggml_backend_opencl_device_context *) buffer->buft->device->context;

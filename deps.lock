@@ -1,0 +1,11 @@
+# name | version | url | sha256 | licence
+ggml|1.3.0 (git 1b7fc2e968acd728a254926a97e673ce375e0942)|https://github.com/ggml-org/ggml/archive/1b7fc2e968acd728a254926a97e673ce375e0942.tar.gz|599f23a93a771419598462322a404708e2d41a243600f31dca6fd79bb43d7c5a|MIT
+opencl-headers|2026.12.21 (git 7bb4d0f409b4f8087e1a978f67f508d6fe9f2e7f)|https://github.com/KhronosGroup/OpenCL-Headers/archive/refs/tags/v2026.12.21.tar.gz|b9772a73e67dec655af06ba7f19c6b34f6f6b67f379728b5a44cf07e39eb2184|Apache-2.0
+opencl-icd-loader|2026.12.21 (git 0681b9e7c4dca4ce378cf09dbf299de28ff545ac)|https://github.com/KhronosGroup/OpenCL-ICD-Loader/archive/refs/tags/v2026.12.21.tar.gz|0fa722b38637df38b38bb7298bdc3b23c24c78adcf7d0db2112f77d1675c84c1|Apache-2.0
+libjpeg-turbo|3.1.0|https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.0/libjpeg-turbo-3.1.0.tar.gz|9564c72b1dfd1d6fe6274c5f95a8d989b59854575d4bbee44ade7bc17aa9bc93|IJG + BSD-3-Clause + Zlib
+gradle|8.9|https://services.gradle.org/distributions/gradle-8.9-bin.zip|d725d707bfabd4dfdc958c624003b3c80accc03f7037b5122c4b1d0ef15cecab|Apache-2.0 (build tool, not linked)
+shaderc|2026.4 (git b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc)|https://codeload.github.com/google/shaderc/tar.gz/b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc|b0f73c2f50df5f24e78fae6d04f1e95131c65ea3ea13fd8998a317a5d632a51f|Apache-2.0
+glslang|git e1b562a8bed273a02f30b59b66a5d499793cede5|https://codeload.github.com/KhronosGroup/glslang/tar.gz/e1b562a8bed273a02f30b59b66a5d499793cede5|907174a24713c6202c146f164bf81783f1fbc79c8cb821a30f18f159eb980312|BSD-3-Clause, BSD-2-Clause, MIT, Apache-2.0, GPL-3.0 with the Bison exception
+spirv-tools|git ef96ed763b43b59b33b31b362f09a02b729fa1c9|https://codeload.github.com/KhronosGroup/SPIRV-Tools/tar.gz/ef96ed763b43b59b33b31b362f09a02b729fa1c9|82c62146083fd558735a3171cf97cfc47903ca7d368482e87f94bd44883c0f00|Apache-2.0
+spirv-headers|git 04fd3caa1e8267e4d95c806cad901181728e1006|https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/04fd3caa1e8267e4d95c806cad901181728e1006|392f4801409aad9c4f1b77745f179952fd6264e4c8bd0fc1bc45dfa6807bf6d0|MIT (Khronos), CC-BY-4.0 for documents
+vulkan-headers|1.4.370.0 (git ca4ece43)|https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.370.0.tar.gz|e5c30210ffe513138552c12f5e3cc98224c9982df6ed93a4b7c76e7a8524ac1e|Apache-2.0 OR MIT

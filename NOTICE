@@ -1,0 +1,17 @@
+loopmap-android
+Copyright 2026 nicholaslu
+
+An unofficial port of LoopMap (https://github.com/facebookresearch/loopmap) to Android.
+It is not made, reviewed or supported by Meta.
+
+The network was rewritten in C++ from LoopMap's source, so this project is a derivative work of
+LoopMap and is distributed under the same terms: the FAIR Noncommercial Research License
+(see LICENSE). NONCOMMERCIAL RESEARCH USE ONLY. This also covers the model files made with
+tools/convert.sh and the results the library calculates.
+
+These parts contain nothing of LoopMap and are under the MIT License:
+
+- patches/       changes to ggml, Copyright (c) 2023-2026 The ggml authors (patches/LICENSE)
+- tools/clemu/   an OpenCL emulator for testing (tools/clemu/LICENSE)
+
+The licences of everything linked into the library are in THIRD_PARTY_NOTICES.txt.

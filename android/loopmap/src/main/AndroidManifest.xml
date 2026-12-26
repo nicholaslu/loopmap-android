@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Optional GPU use: without this line Android 12 and later hide the phone's OpenCL from apps. -->
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <!-- Pixel phones offer it to apps under this name. -->
+        <uses-native-library android:name="libOpenCL-pixel.so" android:required="false" />
+    </application>
+</manifest>

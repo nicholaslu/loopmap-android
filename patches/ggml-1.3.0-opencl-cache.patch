@@ -1,0 +1,184 @@
+--- a/include/ggml-opencl.h
++++ n/include/ggml-opencl.h
+@@ -19,6 +19,9 @@
+ 
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_opencl_reg(void);
+ 
++// Programs built so far in this process: time (compiling or loading), compiled, taken from the cache.
++GGML_BACKEND_API void ggml_backend_opencl_build_stats(double * seconds, int * compiled, int * cached);
++
+ #ifdef  __cplusplus
+ }
+ #endif
+--- a/src/ggml-opencl/cl-common.cpp
++++ n/src/ggml-opencl/cl-common.cpp
+@@ -1,8 +1,17 @@
+ #include "cl-common.h"
+ #include "ops.h"
+ 
++#include <chrono>
+ #include <fstream>
+ 
++static struct { double seconds; int compiled, cached; } g_build_stats;
++
++void ggml_backend_opencl_build_stats(double * seconds, int * compiled, int * cached) {
++    *seconds = g_build_stats.seconds;
++    *compiled = g_build_stats.compiled;
++    *cached = g_build_stats.cached;
++}
++
+ std::string read_file(const std::string &path) {
+     std::ifstream ifs(path);
+     if (!ifs) {
+@@ -21,7 +30,27 @@
+ // when the compiler returns CL_OUT_OF_HOST_MEMORY/CL_OUT_OF_RESOURCES (seen with DK>=256/512)
+ // for FA programs, do clFinish the queue to free up resources, then rebuild (up to 3x)
+ // if retry_queue is provided
++static cl_program compile_program(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, cl_command_queue retry_queue);
++
++// Every compile goes through the program cache and is timed.
+ cl_program build_program_from_source_ex(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, cl_command_queue retry_queue) {
++    const auto t0 = std::chrono::steady_clock::now();
++    const cl_program_cache_state & cache = cl_program_cache_current();
++    cl_program p = cl_program_cache_try_load(cache, ctx, dev, program_buffer, compile_opts);
++    if (p != nullptr) {
++        g_build_stats.cached++;
++    } else {
++        p = compile_program(ctx, dev, program_buffer, compile_opts, fatal, tag, retry_queue);
++        g_build_stats.compiled++;
++        if (p != nullptr) {
++            cl_program_cache_try_save(cache, p, dev, program_buffer, compile_opts);
++        }
++    }
++    g_build_stats.seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++    return p;
++}
++
++static cl_program compile_program(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, bool fatal, const char *tag, cl_command_queue retry_queue) {
+     if (tag) { GGML_LOG_INFO("ggml_opencl: compiling %s\n", tag); }
+     cl_program p;
+     char *program_log;
+@@ -70,24 +99,7 @@
+ }
+ 
+ cl_program build_program_from_source(ggml_backend_opencl_context * backend_ctx, const char* program_buffer, const std::string &compile_opts, bool fatal) {
+-    cl_context   ctx = backend_ctx->context;
+-    cl_device_id dev = backend_ctx->device;
+-
+-    // Try the on-disk binary cache first. Falls through silently on miss or
+-    // any failure; never blocks the build path. Disabled cache => nullptr.
+-    cl_program p_cached = cl_program_cache_try_load(
+-        backend_ctx->program_cache, ctx, dev, program_buffer, compile_opts);
+-    if (p_cached != nullptr) {
+-        return p_cached;
+-    }
+-
+-    cl_program p = build_program_from_source_ex(ctx, dev, program_buffer, compile_opts, fatal);
+-
+-    // Best-effort save of the freshly-built binary (no-op if cache disabled).
+-    if (p != nullptr) {
+-        cl_program_cache_try_save(backend_ctx->program_cache, p, dev, program_buffer, compile_opts);
+-    }
+-    return p;
++    return build_program_from_source_ex(backend_ctx->context, backend_ctx->device, program_buffer, compile_opts, fatal);
+ }
+ 
+ cl_program build_program_from_binary(cl_context ctx, cl_device_id dev, const char* program_buffer, const std::string &compile_opts, size_t bin_size) {
+--- a/src/ggml-opencl/cl-program-cache.cpp
++++ n/src/ggml-opencl/cl-program-cache.cpp
+@@ -304,7 +304,18 @@
+     fflush(stderr);
+ }
+ 
++static cl_program_cache_state g_current;
++
++const cl_program_cache_state & cl_program_cache_current() { return g_current; }
++
++static cl_program_cache_state cache_init(cl_device_id device);
++
+ cl_program_cache_state cl_program_cache_init(cl_device_id device) {
++    g_current = cache_init(device);
++    return g_current;
++}
++
++static cl_program_cache_state cache_init(cl_device_id device) {
+     cl_program_cache_state st;
+ 
+     const char * env = std::getenv("GGML_OPENCL_KERNEL_CACHE_DIR");
+@@ -370,10 +381,21 @@
+         ((uint32_t) file[10] << 16) | ((uint32_t) file[11] << 24);
+     if (fmt != CL_PROGRAM_CACHE_FORMAT_VERSION) { return nullptr; }
+ 
+-    const size_t hdr_len = 16;
++    const size_t hdr_len = 48;
++    if (file.size() <= hdr_len) { return nullptr; }
+     const unsigned char * bin     = file.data() + hdr_len;
+     const size_t          bin_len = file.size() - hdr_len;
+ 
++    uint8_t digest[32];
++    sha256_ctx c;
++    sha256_init(c);
++    sha256_update(c, bin, bin_len);
++    sha256_final(c, digest);
++    if (std::memcmp(digest, file.data() + 16, 32) != 0) {
++        GGML_LOG_WARN("ggml_opencl: kernel cache: damaged file ignored\n");
++        return nullptr;
++    }
++
+     cl_int err     = CL_SUCCESS;
+     cl_int bin_err = CL_SUCCESS;
+     cl_program p = clCreateProgramWithBinary(context, 1, &device, &bin_len, &bin, &bin_err, &err);
+@@ -432,7 +454,7 @@
+     const std::vector<uint8_t> & bin = binaries[0];
+ 
+     std::vector<uint8_t> file;
+-    file.reserve(16 + bin.size());
++    file.reserve(48 + bin.size());
+     file.insert(file.end(), MAGIC, MAGIC + 8);
+     uint32_t fmt = CL_PROGRAM_CACHE_FORMAT_VERSION;
+     file.push_back((uint8_t)  (fmt        & 0xff));
+@@ -440,6 +462,12 @@
+     file.push_back((uint8_t) ((fmt >> 16) & 0xff));
+     file.push_back((uint8_t) ((fmt >> 24) & 0xff));
+     file.push_back(0); file.push_back(0); file.push_back(0); file.push_back(0); // reserved
++    uint8_t digest[32];
++    sha256_ctx c;
++    sha256_init(c);
++    sha256_update(c, bin.data(), bin.size());
++    sha256_final(c, digest);
++    file.insert(file.end(), digest, digest + 32);
+     file.insert(file.end(), bin.begin(), bin.end());
+ 
+     const std::string key  = compute_key(state.key_suffix, source, compile_opts);
+--- a/src/ggml-opencl/cl-program-cache.h
++++ n/src/ggml-opencl/cl-program-cache.h
+@@ -31,7 +31,8 @@
+ //   bytes [0..7]   : magic "GGMLCLBC"
+ //   bytes [8..11]  : uint32_t format version (CL_PROGRAM_CACHE_FORMAT_VERSION)
+ //   bytes [12..15] : uint32_t reserved (0)
+-//   bytes [16..]   : raw cl_program binary as returned by
++//   bytes [16..47] : SHA-256 of the binary; a damaged file is ignored and replaced
++//   bytes [48..]   : raw cl_program binary as returned by
+ //                    clGetProgramInfo(CL_PROGRAM_BINARIES)
+ //
+ // Concurrency: writes go to <name>.tmp.<pid> then atomic rename. On race,
+@@ -49,7 +50,8 @@
+ // are concatenated). Most commits — including kernel changes — do NOT
+ // require bumping this; the source bytes already capture those.
+ // 2: drop E17 binaries built with the printf slowdown (see repack.cpp).
+-#define CL_PROGRAM_CACHE_FORMAT_VERSION 2u
++// 3: checksum added.
++#define CL_PROGRAM_CACHE_FORMAT_VERSION 3u
+ 
+ struct cl_program_cache_state {
+     // Empty string means cache is disabled.
+@@ -60,6 +62,9 @@
+ };
+ 
+ cl_program_cache_state cl_program_cache_init(cl_device_id device);
++
++// The state of the last cl_program_cache_init(), for compile paths that have no backend context.
++const cl_program_cache_state & cl_program_cache_current();
+ 
+ cl_program cl_program_cache_try_load(
+     const cl_program_cache_state & state,

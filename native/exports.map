@@ -1,0 +1,4 @@
+{
+  global: loopmap_*; Java_loopmap_engine_LoopMapNative_*; JNI_OnLoad;
+  local: *;
+};

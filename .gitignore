@@ -1,0 +1,15 @@
+build/
+models/
+out/
+.cache/
+fixtures/
+*.safetensors
+*.gguf
+*.bin
+__pycache__/
+.DS_Store
+android/.gradle/
+android/local.properties
+android/loopmap/build/
+android/loopmap/src/main/jniLibs/
+android/loopmap/src/main/assets/

@@ -1,0 +1,16 @@
+if(LOOPMAP_VULKAN)
+  # Offline: the sources of the shader compiler are given; Vulkan's functions come from
+  # src/vulkan_shim.cc, for tests on the Mac from host/vulkan_host.cc.
+  set(GGML_VULKAN ON CACHE BOOL "" FORCE)
+  set(GGML_VULKAN_SHADERC_SOURCE_DIR "${DEPS}/shaderc" CACHE PATH "" FORCE)
+  set(VULKAN_HEADERS "${DEPS}/Vulkan-Headers-1.4.370.0/include")
+  if(ANDROID)
+    add_library(vulkan_shim STATIC src/vulkan_shim.cc)
+  else()
+    add_library(vulkan_shim STATIC host/vulkan_host.cc)
+  endif()
+  target_include_directories(vulkan_shim PUBLIC ${VULKAN_HEADERS})
+  add_library(Vulkan::Vulkan ALIAS vulkan_shim)
+  set(Vulkan_INCLUDE_DIR "${VULKAN_HEADERS}" CACHE PATH "" FORCE)
+  set(Vulkan_LIBRARY vulkan_shim CACHE STRING "" FORCE)
+endif()

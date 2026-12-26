@@ -1,0 +1,30 @@
+cmake_minimum_required(VERSION 3.22)
+project(loopmap_android C CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+set(DEPS "${CMAKE_CURRENT_SOURCE_DIR}/../build/src" CACHE PATH "unpacked sources, see deps.lock")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../VERSION)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION" LOOPMAP_VERSION LIMIT_COUNT 1)
+option(LOOPMAP_CLEMU "tests on the Mac: OpenCL on an emulated Mali, tools/clemu" OFF)
+option(LOOPMAP_GPU "Metal on macOS, OpenCL on Android" OFF)
+option(LOOPMAP_VULKAN "also ggml's Vulkan backend, with its shader compiler" OFF)
+
+# ggml. Everything that could download something stays off.
+set(FETCHCONTENT_FULLY_DISCONNECTED ON CACHE BOOL "" FORCE)
+foreach(o BUILD_SHARED_LIBS GGML_BUILD_TESTS GGML_BUILD_EXAMPLES GGML_CPU_KLEIDIAI GGML_OPENMP GGML_OPENMP_FETCH
+          GGML_BLAS GGML_ACCELERATE GGML_LLAMAFILE GGML_CCACHE GGML_VULKAN GGML_METAL GGML_OPENCL
+          GGML_OPENCL_USE_ADRENO_BIN_KERNELS GGML_OPENCL_ADRENO_BIN_KERNELS_FETCH)
+  set(${o} OFF CACHE BOOL "" FORCE)
+endforeach()
+if(LOOPMAP_GPU AND APPLE)
+  set(GGML_METAL ON CACHE BOOL "" FORCE)
+endif()
+
+if(ANDROID)
+  include(cmake/android.cmake)
+else()
+  include(cmake/host.cmake)
+endif()
