@@ -21,8 +21,9 @@ struct Options {
   std::string backend = "opencl";  // which GPU interface: opencl, vulkan, or auto = opencl, and vulkan if that fails
   bool must_have_gpu = false;  // internal: no GPU is an error
   bool vk_fast = false;  // Vulkan: allow ggml's matmuls and attention in fp16 and with 8-bit activations; else float32
-  int gpu_check = -1;   // compare the GPU with the CPU first: 1 yes, 0 no, -1 all but Adreno, on which this was measured
-  // OpenCL on a Mali; on other GPUs they do nothing. -1 or "" = the default, chosen by measurement (docs/mali_fast.md).
+  int gpu_check = -1;   // compare the GPU with the CPU first: 1 yes, 0 no, -1 all but Adreno with ggml's kernels
+  std::string adreno;    // OpenCL on Adreno: ggml = ggml's kernels, own = those of docs/adreno_fast.md or an error, "" = own where the GPU can, else ggml
+  // OpenCL on a Mali, or an Adreno with own; on other GPUs they do nothing. -1 or "" = the default, chosen by measurement (docs/mali_fast.md).
   int mali_fuse = -1;    // norm with scale and bias, and the rotary position, in one kernel each: 1
   int gpu_ahead = -1;    // so many graphs, and at most kAheadWork, are given to the GPU before one is waited for: 8. 0 = wait for each
   std::string mali_mm;   // matmul: i8, or f32 (exact)

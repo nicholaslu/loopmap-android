@@ -32,7 +32,8 @@ struct _cl_context {} g_context;
 struct _cl_command_queue {} g_queue;
 struct _cl_event { cl_ulong start, end; } g_event;
 static cl_ulong g_start, g_end;  // of the last launch: launches run one after another and at once
-struct _cl_mem { std::atomic<int> refs{1}; char* p; size_t size; cl_mem parent = nullptr; void* map = nullptr; size_t map_size = 0; };
+struct Image { char* p; size_t width; int type; };  // as in builtins.h
+struct _cl_mem { Image image{}; std::atomic<int> refs{1}; char* p; size_t size; cl_mem parent = nullptr; void* map = nullptr; size_t map_size = 0; };
 constexpr int kWorkers = 8;
 struct Copy { void* dl; int* v[6]; };  // one copy of the program per worker: "local" variables of a kernel are static in it
 struct _cl_program { std::atomic<int> refs{1}; std::string src, opts, log; Copy copy[kWorkers] = {}; };
@@ -40,6 +41,7 @@ struct Arg { bool set = false; uint64_t value = 0; size_t size = 0; cl_mem mem =
 struct _cl_kernel { std::atomic<int> refs{1}; cl_program prog; std::string name, kinds; void (*fn[kWorkers])(uint64_t*); std::vector<Arg> args; };
 
 static const char* env(const char* n) { const char* v = getenv(n); return v && *v ? v : nullptr; }
+static bool adreno() { return env("CLEMU_NAME") && strstr(env("CLEMU_NAME"), "Adreno"); }  // images, and the extensions of an Adreno
 static std::map<std::string, std::pair<int, double>> g_stats;
 static struct AtExit { ~AtExit() { if (env("CLEMU_STATS")) for (auto& [n, s] : g_stats) fprintf(stderr, "clemu: %-34s %6d launches %8.2f s\n", n.c_str(), s.first, s.second); } } g_at_exit;
 
@@ -64,6 +66,8 @@ static void item_main() {
   abort();
 }
 extern "C" __attribute__((visibility("default"), used)) void clemu_barrier() { Worker* w = t_worker; clemu_switch(&w->sp[w->cur], w->main); }
+
+extern "C" __attribute__((visibility("default"), used)) void clemu_bad_image(int i, size_t width, int type) { fprintf(stderr, "clemu: reads pixel %d of an image with %zu, type %d\n", i, width, type); _exit(3); }
 
 // A buffer overrun ends the program: say where.
 static const char* volatile g_kernel = "";
@@ -105,7 +109,8 @@ static cl_int launch(cl_kernel k, cl_uint dim, const size_t* gws, const size_t* 
     char* lpos = (char*)(((uintptr_t)lm.data() + 127) & ~uintptr_t(127));
     for (size_t i = 0; i < k->args.size(); ++i) {
       const Arg& r = k->args[i];
-      if (k->kinds[i] == 'g' || k->kinds[i] == 'c') a[i] = r.mem ? (uint64_t)r.mem->p : 0;
+      if (k->kinds[i] == 'i') a[i] = r.mem ? (uint64_t)&r.mem->image : 0;
+      else if (k->kinds[i] == 'g' || k->kinds[i] == 'c') a[i] = r.mem ? (uint64_t)r.mem->p : 0;
       else if (k->kinds[i] == 'l') { a[i] = (uint64_t)lpos; lpos += (r.size + 127) & ~size_t(127); }
       else a[i] = r.value;
     }
@@ -159,7 +164,7 @@ static void err(cl_int* e, cl_int v) { if (e) *e = v; }
 
 extern "C" {
 cl_int clGetPlatformIDs(cl_uint n, cl_platform_id* p, cl_uint* c) { if (p && n) *p = &g_platform; if (c) *c = 1; return CL_SUCCESS; }
-cl_int clGetPlatformInfo(cl_platform_id, cl_platform_info i, size_t n, void* o, size_t* r) { return put_s(i == CL_PLATFORM_VERSION ? "OpenCL 3.0 clemu" : "ARM Platform (clemu, not a real GPU)", n, o, r); }
+cl_int clGetPlatformInfo(cl_platform_id, cl_platform_info i, size_t n, void* o, size_t* r) { return put_s(i == CL_PLATFORM_VERSION ? "OpenCL 3.0 clemu" : "Platform clemu, not a real GPU", n, o, r); }
 cl_int clGetDeviceIDs(cl_platform_id, cl_device_type, cl_uint n, cl_device_id* d, cl_uint* c) { if (d && n) *d = &g_device; if (c) *c = 1; return CL_SUCCESS; }
 cl_int clGetDeviceInfo(cl_device_id, cl_device_info i, size_t n, void* o, size_t* r) {
   switch (i) {
@@ -168,7 +173,7 @@ cl_int clGetDeviceInfo(cl_device_id, cl_device_info i, size_t n, void* o, size_t
     case CL_DEVICE_VERSION: return put_s("OpenCL 3.0 clemu", n, o, r);
     case CL_DEVICE_OPENCL_C_VERSION: return put_s("OpenCL C 3.0 clemu", n, o, r);
     case CL_DRIVER_VERSION: return put_s("clemu", n, o, r);
-    case CL_DEVICE_EXTENSIONS: return put_s(std::string("cl_khr_global_int32_base_atomics cl_khr_byte_addressable_store ") + (env("CLEMU_NO_FP16") ? "" : "cl_khr_fp16 ") + (env("CLEMU_NO_DOT") ? "" : "cl_arm_integer_dot_product_accumulate_int8 "), n, o, r);  // no subgroups on purpose
+    case CL_DEVICE_EXTENSIONS: return put_s(std::string("cl_khr_global_int32_base_atomics cl_khr_byte_addressable_store ") + (env("CLEMU_NO_FP16") ? "" : "cl_khr_fp16 ") + (adreno() ? "cl_khr_subgroups cl_qcom_reqd_sub_group_size " : "") + (env("CLEMU_NO_DOT") ? "" : adreno() ? "cl_khr_integer_dot_product " : "cl_arm_integer_dot_product_accumulate_int8 "), n, o, r);  // no subgroups on purpose
     case CL_DEVICE_TYPE: return put<cl_device_type>(CL_DEVICE_TYPE_GPU, n, o, r);
     case CL_DEVICE_PLATFORM: return put<cl_platform_id>(&g_platform, n, o, r);
     case CL_DEVICE_GLOBAL_MEM_SIZE: return put<cl_ulong>(8ull << 30, n, o, r);
@@ -180,7 +185,7 @@ cl_int clGetDeviceInfo(cl_device_id, cl_device_info i, size_t n, void* o, size_t
     case CL_DEVICE_MAX_WORK_GROUP_SIZE: return put<size_t>(1024, n, o, r);
     case CL_DEVICE_SVM_CAPABILITIES: return put<cl_device_svm_capabilities>(0, n, o, r);
     case CL_DEVICE_NON_UNIFORM_WORK_GROUP_SUPPORT: return put<cl_bool>(CL_FALSE, n, o, r);
-    case CL_DEVICE_IMAGE_MAX_BUFFER_SIZE: case CL_DEVICE_IMAGE2D_MAX_WIDTH: case CL_DEVICE_IMAGE2D_MAX_HEIGHT: case CL_DEVICE_IMAGE3D_MAX_WIDTH: case CL_DEVICE_IMAGE3D_MAX_HEIGHT: case CL_DEVICE_IMAGE3D_MAX_DEPTH: return put<size_t>(65536, n, o, r);
+    case CL_DEVICE_IMAGE_MAX_BUFFER_SIZE: case CL_DEVICE_IMAGE2D_MAX_WIDTH: case CL_DEVICE_IMAGE2D_MAX_HEIGHT: case CL_DEVICE_IMAGE3D_MAX_WIDTH: case CL_DEVICE_IMAGE3D_MAX_HEIGHT: case CL_DEVICE_IMAGE3D_MAX_DEPTH: return put<size_t>(i == CL_DEVICE_IMAGE_MAX_BUFFER_SIZE && adreno() ? 134217728 : 65536, n, o, r);
     default: return CL_INVALID_VALUE;
   }
 }
@@ -207,7 +212,13 @@ cl_mem clCreateSubBuffer(cl_mem b, cl_mem_flags, cl_buffer_create_type, const vo
   auto* m = new _cl_mem; m->p = b->p + r->origin; m->size = r->size; m->parent = b; ++b->refs; err(e, 0); return m;
 }
 cl_int clReleaseMemObject(cl_mem m) { if (--m->refs == 0) { if (m->parent) clReleaseMemObject(m->parent); else munmap(m->map, m->map_size); delete m; } return CL_SUCCESS; }
-cl_mem clCreateImage(cl_context, cl_mem_flags, const cl_image_format*, const cl_image_desc*, void*, cl_int* e) { fprintf(stderr, "clemu: an image is wanted\n"); err(e, CL_INVALID_OPERATION); return nullptr; }
+cl_mem clCreateImage(cl_context, cl_mem_flags, const cl_image_format* f, const cl_image_desc* d, void*, cl_int* e) {
+  if (adreno() && d->image_type == CL_MEM_OBJECT_IMAGE1D_BUFFER && f->image_channel_order == CL_RGBA && d->buffer) {
+    const int type = f->image_channel_data_type == CL_UNSIGNED_INT32 ? 0 : f->image_channel_data_type == CL_FLOAT ? 1 : f->image_channel_data_type == CL_HALF_FLOAT ? 2 : -1;
+    if (type < 0 || !d->image_width || d->image_width * (type == 2 ? 8 : 16) > d->buffer->size) { err(e, CL_INVALID_IMAGE_SIZE); return nullptr; }
+    auto* m = new _cl_mem; m->p = d->buffer->p; m->size = d->buffer->size; m->parent = d->buffer; ++d->buffer->refs; m->image = {m->p, d->image_width, type}; err(e, 0); return m;
+  }
+  fprintf(stderr, "clemu: an image is wanted\n"); err(e, CL_INVALID_OPERATION); return nullptr; }
 
 cl_program clCreateProgramWithSource(cl_context, cl_uint n, const char** s, const size_t* len, cl_int* e) { auto* p = new _cl_program; for (cl_uint i = 0; i < n; ++i) p->src.append(s[i], len && len[i] ? len[i] : strlen(s[i])); err(e, 0); return p; }
 cl_program clCreateProgramWithBinary(cl_context, cl_uint, const cl_device_id*, const size_t* n, const unsigned char** b, cl_int* st, cl_int* e) { auto* p = new _cl_program; p->src.assign((const char*)b[0], n[0]); err(st, 0); err(e, 0); return p; }
@@ -252,14 +263,16 @@ cl_int clSetKernelArg(cl_kernel k, cl_uint i, size_t n, const void* v) {
   Arg& a = k->args[i];
   a = Arg{true, 0, n, nullptr};
   if (k->kinds[i] == 'l') return v ? CL_INVALID_ARG_VALUE : CL_SUCCESS;
-  if (k->kinds[i] == 'g' || k->kinds[i] == 'c') { if (n != sizeof(cl_mem)) return CL_INVALID_ARG_SIZE; a.mem = v ? *(const cl_mem*)v : nullptr; return CL_SUCCESS; }
+  if (k->kinds[i] == 'i' && (n != sizeof(cl_mem) || !v || !(*(const cl_mem*)v)->image.p)) { fprintf(stderr, "clemu: %s: argument %u must be an image\n", k->name.c_str(), i); return CL_INVALID_ARG_VALUE; }
+  if (k->kinds[i] != 'i' && n == sizeof(cl_mem) && k->kinds[i] != 's' && v && *(const cl_mem*)v && (*(const cl_mem*)v)->image.p) return CL_INVALID_ARG_VALUE;
+  if (strchr("gci", k->kinds[i])) { if (n != sizeof(cl_mem)) return CL_INVALID_ARG_SIZE; a.mem = v ? *(const cl_mem*)v : nullptr; return CL_SUCCESS; }
   if (!v || n > 8) return CL_INVALID_ARG_SIZE;
   memcpy(&a.value, v, n); return CL_SUCCESS;
 }
 cl_int clGetKernelInfo(cl_kernel k, cl_kernel_info, size_t n, void* o, size_t* r) { return put_s(k->name, n, o, r); }
 // CLEMU_KERNEL_WG=<n>: the attention kernels allow only work-groups up to n
 static size_t max_wg(cl_kernel k) { const char* e = getenv("CLEMU_KERNEL_WG"); return e && !k->name.compare(0, 3, "fa_") ? atoi(e) : 1024; }
-cl_int clGetKernelWorkGroupInfo(cl_kernel k, cl_device_id, cl_kernel_work_group_info i, size_t n, void* o, size_t* r) { return i == CL_KERNEL_WORK_GROUP_SIZE ? put<size_t>(max_wg(k), n, o, r) : i == CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE ? put<size_t>(16, n, o, r) : put<cl_ulong>(0, n, o, r); }
+cl_int clGetKernelWorkGroupInfo(cl_kernel k, cl_device_id, cl_kernel_work_group_info i, size_t n, void* o, size_t* r) { return i == CL_KERNEL_WORK_GROUP_SIZE ? put<size_t>(max_wg(k), n, o, r) : i == CL_KERNEL_LOCAL_MEM_SIZE ? put<cl_ulong>(0, n, o, r) : i == CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE ? put<size_t>(16, n, o, r) : put<cl_ulong>(0, n, o, r); }
 cl_int clGetKernelSubGroupInfo(cl_kernel, cl_device_id, cl_kernel_sub_group_info, size_t, const void*, size_t, void*, size_t*) { return CL_INVALID_OPERATION; }
 cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint d, const size_t*, const size_t* g, const size_t* l, cl_uint, const cl_event*, cl_event* ev) { 
   if (l) { size_t n = 1; for (cl_uint i = 0; i < d; ++i) n *= l[i]; if (n > max_wg(k)) return CL_INVALID_WORK_GROUP_SIZE; }

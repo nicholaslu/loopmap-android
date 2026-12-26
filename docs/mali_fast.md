@@ -13,7 +13,7 @@
 
 GPUs without an integer dot product use `f32` for the matmul and `pp` for the attention; drivers that allow only small work-groups use the three simple kernels everywhere. Both were
 tested on the emulator only. **Other Malis than the G710 have not been tried**: the check before each run protects against wrong results, not against slow ones.
-For tests: `mali_mm=i8|f32`, `mali_fa=ii|pp|ff`, `mali_fuse=0|1`, `gpu_ahead=0..64`. **None of this touches Adreno.**
+For tests: `mali_mm=i8|f32`, `mali_fa=ii|pp|ff`, `mali_fuse=0|1`, `gpu_ahead=0..64`. Adreno: `docs/adreno_fast.md`.
 
 ## Time on the Pixel 7a (Mali-G710), 50 images
 | | Time | Poses |
@@ -65,7 +65,7 @@ By set, without layer 15: 36.4 to 37.6 in the six real flights, 36.6 to 37.0 in 
 What happens above the limit of 64: **the run goes on.** After each layer whose attention was in int8 or fp16 the largest score is read back. If it is too large, the layer is
 computed once more in float32 from a copy of its input, and in the second pass it is exact from the start. That costs about 2 s per layer at 50 images (**estimate** from the bench: 8 x 0.23 s) instead of
 minutes on the CPU. The layers are listed in `report.json` (`mali.exact_layers`), with the largest score. Price of the guard: a copy of the tokens per layer (33 MB at 50 images)
-and one wait; about 0.6 s per run (measured on the phone).
+and one wait; about 0.3 s per run (**estimate**).
 
 ## Limits of the check before each run
 - Exact operations: 1e-3.

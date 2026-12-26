@@ -65,4 +65,22 @@ half16 F convert_half16(char16 v) { return __builtin_convertvector(v, half16); }
 float4 __attribute__((overloadable)) vload_half4(size_t i, const __global half * p) { p += 4 * i; return (float4)(p[0], p[1], p[2], p[3]); }
 char16 __attribute__((overloadable)) vload16(size_t i, const __global char * p) { return ((const __global char16 *) p)[i]; }
 char8 __attribute__((overloadable)) vload8(size_t i, const __global char * p) { return ((const __global char8 *) p)[i]; }
+float4 F min(float4 a, float4 b) { return -max(-a, -b); }
+half4 F convert_half4(half4 v) { return v; }
+
+uint4 __attribute__((overloadable)) vload4(size_t i, const __local uint * p) { p += 4 * i; return (uint4)(p[0], p[1], p[2], p[3]); }
+int F dot_acc_sat_4x8packed_ss_int(uint a, uint b, int c) { return c + dot(as_char4(a), as_char4(b)); }
+// Images over a buffer, as clCreateImage in clemu.cc makes them. Reading outside, or as another type, stops the program.
+struct clemu_image { __global char * p; size_t width; int type; };
+#define image1d_buffer_t __global const struct clemu_image *
+#define read_only
+void clemu_bad_image(int, size_t, int);
+#define PIXEL(T, t) if (im->type != t || i < 0 || i >= im->width) clemu_bad_image(i, im->width, im->type); return ((__global T *) im->p)[i];
+uint4 __attribute__((overloadable)) clemu_ui(image1d_buffer_t im, int i) { PIXEL(uint4, 0) }
+half4 __attribute__((overloadable)) clemu_h(image1d_buffer_t im, int i) { PIXEL(half4, 2) }
+float4 __attribute__((overloadable)) clemu_f(image1d_buffer_t im, int i) { PIXEL(float4, 1) }
+#undef PIXEL
+#define read_imageui clemu_ui
+#define read_imageh clemu_h
+#define read_imagef clemu_f
 #undef F

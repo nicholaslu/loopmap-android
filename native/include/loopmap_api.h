@@ -22,13 +22,15 @@
  *                     does not work vulkan, then the CPU; 1 = opencl. report.json says what was used ("backend") and why
  *   vk_fast (0)       1 = with Vulkan let ggml compute in fp16 and with 8-bit activations where the GPU can: faster,
  *                     less exact, and the check below may refuse it. The first Vulkan run of a process decides
- *   mali_mm, mali_fa, mali_fuse (-1), gpu_ahead (-1)   for tests with OpenCL on a Mali; leave them out. The defaults were chosen
- *                     by measurement, see docs/mali_fast.md
+ *   mali_mm, mali_fa, mali_fuse (-1), gpu_ahead (-1)   for tests with OpenCL on a Mali or Adreno; leave them out. The defaults
+ *                     were chosen by measurement, see docs/mali_fast.md and docs/adreno_fast.md
+ *   adreno ()         OpenCL on an Adreno: ggml = the kernels of ggml, own = ours, or an error if the GPU cannot run them.
+ *                     Default: ours where the GPU can, else those of ggml. Only the Adreno 825 has been measured
  *   gpu_cache ()      an app-owned folder (e.g. the app's cache folder) for compiled GPU programs, so that
  *                     later runs start faster; a new driver, device or library version compiles again, a
  *                     damaged file too. The first run of a process decides the folder. Default: not kept
  *   gpu_check (-1)    before using a GPU, compare every kind of operation with the CPU (a few seconds): 1 yes,
- *                     0 no, -1 always except with OpenCL on an Adreno. If it fails, the CPU is used
+ *                     0 no, -1 always except with ggml's kernels on an Adreno. If it fails, the CPU is used
  *   chunk (1024)      tokens computed at a time; smaller needs less memory
  *   kv_f32 (0)        1 = attention keys and values in float32 (more memory, closer to the original)
  *   repack (1)        0 = keep the weights in the file's layout (slower, for comparison)

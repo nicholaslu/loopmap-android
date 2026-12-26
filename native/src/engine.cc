@@ -254,6 +254,7 @@ void Engine::open_backends() {
     if (o_.backend == "opencl") {
       why.clear();
       // Compiled GPU programs are kept only in the folder the caller names.
+      if (!o_.adreno.empty()) setenv("GGML_OPENCL_ADRENO", o_.adreno.c_str(), 1);
       if (!o_.mali_mm.empty()) setenv("GGML_OPENCL_MALI_MM", o_.mali_mm.c_str(), 1);
       if (!o_.mali_fa.empty()) setenv("GGML_OPENCL_MALI_FA", o_.mali_fa.c_str(), 1);
       if (o_.mali_fuse >= 0) setenv("GGML_OPENCL_MALI_FUSE", o_.mali_fuse ? "1" : "0", 1);
@@ -297,8 +298,9 @@ void Engine::open_backends() {
   if (info_.backend == "OpenCL" && *ggml_backend_opencl_mali_form(gpu_.get(), 0)) {
     info_.mali_mm = ggml_backend_opencl_mali_form(gpu_.get(), 0);
     info_.mali_fa = ggml_backend_opencl_mali_form(gpu_.get(), 1);
-    ahead_most_ = o_.gpu_ahead < 0 ? 8 : o_.gpu_ahead;
+    ahead_most_ = 8;
   }
+  if (info_.backend == "OpenCL" && o_.gpu_ahead >= 0) ahead_most_ = o_.gpu_ahead;
 #endif
   if (!gpu_ && o_.repack)
     if (auto f = (ggml_backend_dev_get_extra_bufts_t)proc("ggml_backend_dev_get_extra_bufts")) repack_ = f(dev)[0];
@@ -307,7 +309,8 @@ void Engine::open_backends() {
   if (!sched_) fail("cannot create ggml's scheduler");
   // OpenCL compiles its programs at the first allocation: do it here, so that it is not hidden elsewhere.
   if (gpu_) Buf(ggml_backend_alloc_buffer(gpu_.get(), 1));
-  if (gpu_ && (o_.gpu_check > 0 || (o_.gpu_check < 0 && (info_.device.find("Adreno") == std::string::npos || info_.backend == "Vulkan") && info_.device.find("Apple") == std::string::npos))) {
+  if (gpu_ && (o_.gpu_check > 0 || (o_.gpu_check < 0 && (info_.device.find("Adreno") == std::string::npos || info_.backend == "Vulkan" || !info_.mali_mm.empty()) && info_.device.find("Apple") == std::string::npos))) {
+    const double t1 = now();
     double worst = 0, over = 0, limit = kGpuLimit; std::string name; int n = 0, cpu = 0;  // over: relative to the limit
     for (auto& c : gpu_check(gpu_.get(), cpu_.get())) {
       check();
@@ -316,7 +319,7 @@ void Engine::open_backends() {
       if (!(c.relative / c.limit <= over)) { over = c.relative / c.limit; worst = c.relative; limit = c.limit; name = c.name; }
     }
     char b[200];
-    snprintf(b, sizeof b, "%d operations, largest relative error %.1e (%s%s), %d left to the CPU", n, worst, name.c_str(), limit > kGpuLimit ? (", limit " + std::to_string(limit).substr(0, 6)).c_str() : "", cpu);
+    snprintf(b, sizeof b, "%d operations in %.1f s, largest relative error %.1e (%s%s), %d left to the CPU", n, now() - t1, worst, name.c_str(), limit > kGpuLimit ? (", limit " + std::to_string(limit).substr(0, 6)).c_str() : "", cpu);
     info_.check = b;
 #ifdef LOOPMAP_OPENCL
     if (!info_.mali_fa.empty()) {

@@ -9,15 +9,18 @@ image in a set, on the phone itself. LoopMap is a neural network by Meta for str
 It is one file, `libloopmap_android.so` (arm64-v8a, Android 8.0 or later), with a small C and Kotlin interface. It runs on
 [ggml](https://github.com/ggml-org/ggml), on the GPU through OpenCL (Adreno and Mali) or on the CPU.
 
-| 50 images, 2 passes | Time | Error (median) |
-|---|---|---|
-| Pixel 7a (Mali-G710), GPU | 99 s | 0.91°, 49 mm |
-| Pixel 7a, CPU | 266 s | 0.91°, 57 mm |
-| POCO F7 (Adreno 825), GPU | 81 s | 1.81°, 53 mm |
+| 50 images, 256 x 144 pixels, 2 passes | Time | Median error | After refinement |
+|---|---|---|---|
+| POCO F7 (Adreno 825), GPU | **36 s** | 0.84°, 52 mm | 0.015°, 0.4 mm |
+| Pixel 7a (Mali-G710), GPU | **99 s** | 0.91°, 49 mm | 0.015°, 0.4 mm |
+| Pixel 7a, CPU | 266 s | 0.91°, 57 mm | 0.015°, 0.4 mm |
+| For reference: original LoopMap on an RTX 4090 | 0.9 s | 1.20°, 69 mm | 0.015°, 0.4 mm |
 
-Measured from the command line on rendered images of a room, 256 x 144 pixels, with the 4-bit model. The poses are a good start,
-not a final result: refine them with bundle adjustment, for example with COLMAP. LoopMap's strength is a scene with repeating
-patterns, where matching features goes wrong.
+One set of rendered images of a room, run from the command line; the phones use the 4-bit model. The RTX 4090's time leaves out
+loading the model (5 s). With 512 x 288 pixels and 4 passes it needs 3.8 s, with an error of 0.34° and 14 mm.
+
+The poses are a good start, not a final result: refine them with bundle adjustment. Here COLMAP did that on a computer; its time
+is not included. LoopMap's strength is a scene with repeating patterns, where matching features goes wrong.
 
 ## Get the model
 1. Ask for access on [Meta's page at Hugging Face](https://huggingface.co/facebook/loopmap) and download `model.safetensors`.
@@ -55,6 +58,7 @@ LoopMapNative.destroy(job)
 
 ## Read more
 - [docs/architecture.md](docs/architecture.md): the network, tensor by tensor
+- [docs/adreno_fast.md](docs/adreno_fast.md): what makes it fast on Adreno
 - [docs/mali.md](docs/mali.md) and [docs/mali_fast.md](docs/mali_fast.md): ggml's OpenCL code on Mali GPUs, and making it fast
 - [docs/vulkan.md](docs/vulkan.md): the Vulkan backend
 

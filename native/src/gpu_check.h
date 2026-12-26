@@ -16,6 +16,7 @@ constexpr double kHalfLimit = 3e-3, kLargestScore = 64;
 // only: a single operation, also one of the extra ones for diagnosis (long attention); -1 = all but those.
 // seconds is measured only with `only`: the fastest of 3 runs after a first one. done is called after each.
 std::vector<GpuCheck> gpu_check(ggml_backend_t gpu, ggml_backend_t cpu, int only = -1, const std::function<void(const GpuCheck&)>& done = nullptr);
+void gpu_outputs(ggml_backend_t gpu, const std::string& file);  // the results of all these operations, to compare two GPUs bit by bit
 std::vector<std::string> gpu_check_names(int* regular);  // regular: how many of them the check before a run uses
 struct Options;
 GpuCheck probe_one(const Options& o, int operation, std::string* device);  // a single operation; throws if the GPU fails

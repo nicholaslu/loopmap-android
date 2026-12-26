@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -57,6 +58,7 @@ bool run(const Case& c, ggml_backend_t be, bool exact, std::vector<float>& out, 
     for (int i = 0; i < 3; ++i) {
       const auto t0 = std::chrono::steady_clock::now();
       if (ggml_backend_graph_compute(be, g) != GGML_STATUS_SUCCESS) throw std::runtime_error("the GPU check could not run");
+      ggml_backend_synchronize(be);
       *seconds = std::min(*seconds, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
   }
@@ -242,6 +244,16 @@ std::vector<GpuCheck> gpu_check(ggml_backend_t gpu, ggml_backend_t cpu, int only
     } catch (const std::exception& e) { throw std::runtime_error(c.name + std::string(": ") + e.what()); }
   }
   return r;
+}
+
+void gpu_outputs(ggml_backend_t gpu, const std::string& file) {
+  std::ofstream f(file, std::ios::binary);
+  size_t regular;
+  for (auto& c : cases(&regular)) {
+    std::vector<float> v;
+    if (run(c, gpu, false, v)) { f << c.name << "\n"; f.write((const char*)v.data(), (std::streamsize)(v.size() * 4)); }
+  }
+  if (!f) throw std::runtime_error("cannot write " + file);
 }
 
 }  // namespace lm

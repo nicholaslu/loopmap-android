@@ -48,7 +48,7 @@ its files are as ggml ships them. `GGML_OPENCL_DEBUG_FINISH=1` waits after every
 ## When something goes wrong
 Any OpenCL error, failed compilation, wrong result or non-finite number: the whole job starts again on the CPU, and `note`
 in report.json says why. The GPU is then not tried again in that process. Before the network starts, 23 operations are
-compared with exact float32 on the CPU; this happens on every GPU except Adreno (`gpu_check`). `images.txt` and
+compared with exact float32 on the CPU; this happens on every GPU except an Adreno with ggml's kernels (`gpu_check`). `images.txt` and
 `report.json` are deleted at the start and appear only when complete. Not covered: a crash inside the driver, or a hang.
 
 `tools/clemu/test_faults.sh` provokes 26 faults on the emulator: 11 with whole runs, which all end with the same poses as a

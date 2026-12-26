@@ -119,7 +119,8 @@ void run_job(loopmap_job* job, const char* text, const lm::Progress& progress) {
   if (o.gpu_cache.find_first_not_of('/') == std::string::npos && !o.gpu_cache.empty()) throw BadOption("gpu_cache must be a folder of its own");
   const int side = num("long_side", "256", 16, 1024), most = num("max_images", "100", 1, 1000);
   if (side % 16) throw BadOption("long_side must be a multiple of 16");
-  o.passes = num("passes", "2", 1, 32); o.threads = num("threads", "0", 0, 64); set_gpu(o, take("gpu", "0")); o.vk_fast = num("vk_fast", "0", 0, 1); o.mali_mm = take("mali_mm", ""); o.mali_fa = take("mali_fa", ""); o.mali_fuse = num("mali_fuse", "-1", -1, 1); o.gpu_ahead = num("gpu_ahead", "-1", -1, 64);
+  o.passes = num("passes", "2", 1, 32); o.threads = num("threads", "0", 0, 64); set_gpu(o, take("gpu", "0")); o.vk_fast = num("vk_fast", "0", 0, 1); o.adreno = take("adreno", ""); o.mali_mm = take("mali_mm", ""); o.mali_fa = take("mali_fa", ""); o.mali_fuse = num("mali_fuse", "-1", -1, 1); o.gpu_ahead = num("gpu_ahead", "-1", -1, 64);
+  if (!one_of(o.adreno, {"", "ggml", "own"})) throw BadOption("adreno must be ggml or own");
   if (!one_of(o.mali_mm, {"", "i8", "f32", "ggml"})) throw BadOption("mali_mm must be i8 or f32");
   if (!one_of(o.mali_fa, {"", "ii", "pp", "ff"})) throw BadOption("mali_fa must be ii, pp or ff"); o.gpu_check = num("gpu_check", "-1", -1, 1);
   o.chunk = num("chunk", "1024", 64, 65536); o.kv_f32 = num("kv_f32", "0", 0, 1); o.repack = num("repack", "1", 0, 1);
@@ -184,7 +185,7 @@ void run_job(loopmap_job* job, const char* text, const lm::Progress& progress) {
            names.size(), w, h, o.passes, info.threads, o.chunk, (int)o.kv_f32, t1 - t0, info.start_s, info.load_s, info.encoder_s, info.trunk_s, info.head_s, t2 - t1, now() - t0,
            info.compile_s, info.compiled, info.cached, peak_mb());
   job->report = "{\"version\": " + quote(loopmap_version()) + ", \"device\": " + quote(info.device) + ", \"backend\": " + quote(info.backend) + ", \"cpu\": " + quote(info.cpu) + ", \"note\": " + quote(info.note) +
-                ", \"gpu_check\": " + quote(info.check) + (info.mali_mm.empty() ? "" : ", \"mali\": {\"matmul\": " + quote(info.mali_mm) + ", \"attention\": " + quote(info.mali_fa) + ", \"largest_score\": " + std::to_string(info.largest_score) + ", \"exact_layers\": " + quote(info.exact_layers) + "}") + ", \"weights\": " + quote(info.weight_type) + ", " + b + "}\n";
+                ", \"gpu_check\": " + quote(info.check) + (info.mali_mm.empty() ? "" : (info.device.find("Adreno") != std::string::npos ? ", \"adreno\": {\"matmul\": " : ", \"mali\": {\"matmul\": ") + quote(info.mali_mm) + ", \"attention\": " + quote(info.mali_fa) + ", \"largest_score\": " + std::to_string(info.largest_score) + ", \"exact_layers\": " + quote(info.exact_layers) + "}") + ", \"weights\": " + quote(info.weight_type) + ", " + b + "}\n";
   const fs::path report = fs::path(out) / "report.json", part = fs::path(out) / "report.json.part";
   if (FILE* f = fopen(part.string().c_str(), "w")) { fputs(job->report.c_str(), f); if (!fclose(f)) fs::rename(part, report, ec); }
 }
@@ -219,7 +220,7 @@ int loopmap_probe(loopmap_job* job, const char* text) {
     lm::Options o;
     if (opt.count("gpu_cache") && !opt["gpu_cache"].empty()) o.gpu_cache = cache_folder(opt["gpu_cache"]);
     if (opt.count("gpu") && opt["gpu"] != "0" && opt["gpu"] != "auto") set_gpu(o, opt["gpu"]);
-    o.mali_mm = opt["mali_mm"]; o.mali_fa = opt["mali_fa"];
+    o.adreno = opt["adreno"]; o.mali_mm = opt["mali_mm"]; o.mali_fa = opt["mali_fa"];
     if (opt.count("vk_fast")) o.vk_fast = opt["vk_fast"] == "1";
     if (opt.count("threads")) o.threads = atoi(opt["threads"].c_str());
     job->report = "{\"version\": " + quote(loopmap_version()) + ", " + lm::probe(o) + "}\n";

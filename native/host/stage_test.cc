@@ -15,6 +15,7 @@
 #include <chrono>
 #include <thread>
 #include "../src/engine.h"
+#include "../src/gpu_check.h"
 namespace fs = std::filesystem;
 struct Npy { std::vector<int64_t> shape; std::vector<float> f; std::vector<uint8_t> u; };
 static bool load(const std::string& p, Npy* n) {
@@ -126,6 +127,12 @@ int main(int argc, char** argv) try {
     }
     return worst < 2 ? 0 : 1;
   }
+  if (argc == 4 && !strcmp(argv[1], "outputs")) {  // outputs <folder for compiled programs> <file>
+    lm::Options o;
+    o.gpu_cache = argv[2];
+    lm::with_gpu(o, [&](ggml_backend* g, ggml_backend*) { lm::gpu_outputs(g, argv[3]); });
+    return 0;
+  }
 #ifdef LOOPMAP_ATTENTION_TEST
   if (argc == 2 && !strcmp(argv[1], "equal")) {
     int bad = -1;
@@ -142,6 +149,7 @@ int main(int argc, char** argv) try {
   lm::Options o;
   if (const char* b = getenv("LOOPMAP_BACKEND")) o.backend = b;  // opencl, vulkan
   o.vk_fast = getenv("LOOPMAP_VK_FAST") != nullptr;
+  if (const char* b = getenv("GGML_OPENCL_ADRENO")) o.adreno = b;
   if (const char* b = getenv("GGML_OPENCL_MALI_FA")) o.mali_fa = b;
   if (const char* b = getenv("LOOPMAP_FUSE")) o.mali_fuse = atoi(b);
   if (const char* b = getenv("LOOPMAP_AHEAD")) o.gpu_ahead = atoi(b);

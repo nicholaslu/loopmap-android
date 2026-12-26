@@ -14,7 +14,8 @@ for m in re.finditer(r"\b(?:__)?kernel\s+void\s+(\w+)\s*\(([^)]*)\)\s*\{", text)
     kinds, call = "", []
     for i, a in enumerate(x.strip() for x in m[2].split(",")):
         ty = re.sub(r"\b\w+\s*$", "", a).strip() if not a.endswith("*") else a
-        if "*" in a: kinds += "l" if re.search(r"\b(__)?local\b", a) else "c" if re.search(r"\bconst\b", a) else "g"; call.append(f"({ty})a[{i}]")
+        if "image1d_buffer_t" in a: kinds += "i"; call.append(f"(image1d_buffer_t)a[{i}]")
+        elif "*" in a: kinds += "l" if re.search(r"\b(__)?local\b", a) else "c" if re.search(r"\bconst\b", a) else "g"; call.append(f"({ty})a[{i}]")
         else: kinds += "s"; ty = re.sub(r"\bconst\b", "", ty); call.append(f"*(__private {ty} *)&a[{i}]")
     wrap.append(f'__constant char clemu_kinds_{m[1]}[] = "{kinds}"; void clemu_call_{m[1]}(__private ulong * a) {{ {m[1]}({", ".join(call)}); }}')
 unit = Path(out).with_suffix(".unit.cl")
