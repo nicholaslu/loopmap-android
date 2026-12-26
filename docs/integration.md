@@ -29,8 +29,9 @@ To check in the finished app: Android Studio, "Merged Manifest", or `aapt2 dump 
 The library then tries `libOpenCL.so`, `libOpenCL-pixel.so` and the two usual full paths. The Pixel library hands out its functions itself: `enableOpenCL()` is called once, then
 `loadOpenCLPointer(name)` for each function. This is what TensorFlow Lite does, compared with its source.
 
-**Not tested yet:** all runs so far were started from adb shell, which may open any library. Whether it works inside an app process is only known after the first run in the app. How to see it:
-`report.json` has `"backend": "OpenCL"`. If not, `note` holds the text of the failed `dlopen`, for example "not accessible for the namespace".
+**Tested inside an app** on a POCO F7 (Adreno 825) and a Pixel 7a (Mali-G710), in a process of its own: the GPU was used, and 60 images took
+46 and 131 s. To see it in yours: `report.json` has `"backend": "OpenCL"`. If not, `note` holds the text of the failed `dlopen`, for example
+"not accessible for the namespace".
 
 ## 2. What else matters
 - **`gpu_cache`: always give a folder of the app**, for example below `codeCacheDir`, which Android empties at an app update. Without it the programs are compiled in every run (1 to 2 s; on an Adreno that uses
